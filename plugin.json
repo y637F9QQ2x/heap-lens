@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Heap Lens",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "glibc heap analyzer: chunks, arenas, tcache, free lists and corruption checks",
+  "longdescription": "Heap Lens decodes the glibc ptmalloc heap (glibc 2.17 to 2.44) from memory a Binary Ninja view can read: a core dump, a debugger view or a raw memory dump. Open the view, select the start of the [heap] mapping (or of a thread heap) and run Plugins > Heap Lens > Analyze Heap Starting Here, or run Analyze Main Heap / Analyze All Arenas to let it find the heaps from main_arena. It walks every chunk, the arena's fastbins, unsorted, small and large bins and the tcache, and reports where they disagree, the way glibc's own integrity checks would: double frees, broken fd/bk and nextsize links, overwritten sizes and top chunks, NON_MAIN_ARENA and IS_MMAPPED misuse, tcache count and key problems. The glibc version and structure layout are detected from the data. Results appear as a Markdown report with clickable addresses, optional comments, issue tags and structure types. A static executable on disk has no heap to analyse.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

@@ -1,0 +1,17 @@
+[project]
+name = "heap-lens"
+version = "1.0.0"
+description = "glibc heap analyzer: chunks, arenas, tcache, free lists and corruption checks"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["heap_lens/core"]
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true

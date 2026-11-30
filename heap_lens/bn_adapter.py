@@ -1,0 +1,1076 @@
+"""Binary Ninja glue: turns views into core models and writes results back.
+
+This is the only module besides :mod:`.plugin` that imports
+``binaryninja``.  Memory is read on demand, page by page, through
+``BinaryView.read`` (:class:`~.core.memory.PagedMemory`), so links into any
+readable segment can be followed and an unreadable page only leaves a hole.
+Writing is limited to address comments (marked with :data:`COMMENT_MARKER`
+so they can be removed again), data tags of the :data:`TAG_TYPE` type,
+optionally the glibc structure types, and view metadata.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+import binaryninja
+
+from .core.analysis import AnalysisOptions, ArenaSet, HeapReport, analyze_arenas, analyze_heap, locate_arena_by_top
+from .core.bins import MAX_CHAIN_LIMIT
+from .core.cdecls import STRUCT_NAMES, c_declarations
+from .core.chunk import MAX_CHUNKS_LIMIT, WALK_END, Chunk, parse_chunk, read_chunk as core_read_chunk, walk_heap
+from .core.chunkview import ChunkView, inspect_chunk
+from .core.errors import ParseError
+from .core.heaps import heap_for_ptr, read_heap_info
+from .core.memory import ByteReader, Memory, PagedMemory
+from .core.params import (
+    DEFAULT_GLIBC,
+    DEFAULT_PAGE_SIZE,
+    TCACHE_BINS_LIMIT,
+    TCACHE_COUNT_LIMIT,
+    HeapParams,
+    check_page_size,
+    format_glibc_version,
+    parse_glibc_version,
+)
+from .core.progress import as_ticker
+from .core.report import annotations_for, annotations_for_set, arena_set_to_dict, report_to_dict
+from .core.version import BANNER_MARKER, LIBC_PATH_MARKER, version_from_banner, version_from_path
+
+__all__ = [
+    "COMMENT_MARKER",
+    "DEFAULT_MAX_READ",
+    "METADATA_ANNOTATED",
+    "METADATA_INSPECTION",
+    "METADATA_REPORT",
+    "METADATA_TAGGED",
+    "METADATA_TYPED",
+    "TAG_TYPE",
+    "AnnotateResult",
+    "StoredLayout",
+    "analyze_view",
+    "analyze_view_arenas",
+    "annotate",
+    "apply_types",
+    "arena_setting",
+    "chunk_view_options",
+    "clear_annotations",
+    "default_alignment",
+    "detect_glibc_version",
+    "detect_glibc_version_cached",
+    "find_arena_for_heap",
+    "find_global_max_fast",
+    "find_main_arena",
+    "find_mp",
+    "has_heap_wide_report",
+    "inspect_chunk_at",
+    "is_partial",
+    "load_inspection",
+    "load_report",
+    "looks_like_thread_heap",
+    "options_from_settings",
+    "parse_address_text",
+    "read_chunk",
+    "read_memory",
+    "readable_span",
+    "resolve_arena_address",
+    "setting",
+    "setting_changed_since",
+    "show_report",
+    "store_report",
+    "stored_layout",
+    "supported_view",
+    "tcache_from_selection",
+    "view_endianness",
+    "view_memory",
+    "view_pointer_size",
+]
+
+COMMENT_MARKER = "[heap-lens]"
+METADATA_REPORT = "heaplens.report"
+METADATA_INSPECTION = "heaplens.inspection"
+METADATA_ANNOTATED = "heaplens.annotated"
+METADATA_TAGGED = "heaplens.tagged"
+METADATA_TYPED = "heaplens.typed"
+TAG_TYPE = "Heap Lens issue"
+TAG_ICON = "HL"
+DEFAULT_MAX_READ = 256 * 1024 * 1024
+ARENA_SYMBOLS = ("main_arena",)
+MP_SYMBOLS = ("mp_",)
+GLOBAL_MAX_FAST_SYMBOLS = ("global_max_fast",)
+MAX_VERSION_HITS = 8
+SUPPORTED_GLIBC = tuple(f"2.{minor}" for minor in range(17, 45))
+DETECTION_CACHE_LIMIT = 16
+SETTING_VERSION_SOURCE = "setting heaplens.glibcVersion"
+# session id -> (view extent fingerprint at detection time, detection result)
+_DETECTED: Dict[int, Tuple[Tuple[int, int, int], Optional[Tuple[Tuple[int, int], str]]]] = {}
+
+Result = Union[HeapReport, ArenaSet]
+
+
+# ---------------------------------------------------------------------------
+# view properties and settings
+# ---------------------------------------------------------------------------
+
+
+def view_pointer_size(bv: Any) -> int:
+    """Pointer size of the view's architecture (falls back to ``bv.address_size``)."""
+    arch = getattr(bv, "arch", None)
+    size = getattr(arch, "address_size", None) if arch is not None else None
+    if not size:
+        size = getattr(bv, "address_size", None)
+    if size not in (4, 8):
+        raise ParseError(f"unsupported address size {size!r}; Heap Lens handles 32- and 64-bit targets")
+    return int(size)
+
+
+def view_endianness(bv: Any) -> str:
+    big = getattr(getattr(binaryninja, "Endianness", None), "BigEndian", None)
+    value = getattr(bv, "endianness", None)
+    if value is None:
+        value = getattr(getattr(bv, "arch", None), "endianness", None)
+    return "big" if big is not None and value == big else "little"
+
+
+def supported_view(bv: Any) -> bool:
+    """True for views whose pointer size Heap Lens understands."""
+    if bv is None:
+        return False
+    try:
+        view_pointer_size(bv)
+    except ParseError:
+        return False
+    return True
+
+
+def _arch_name(bv: Any) -> str:
+    return str(getattr(getattr(bv, "arch", None), "name", "") or "").lower()
+
+
+def default_alignment(bv: Any, ptrsize: int, glibc_version: Tuple[int, int]) -> int:
+    """``MALLOC_ALIGNMENT`` glibc uses for the view's architecture.
+
+    glibc's generic definition is ``max(2 * SIZE_SZ, __alignof__(long
+    double))``; i386 defines 16 explicitly (glibc 2.26+).  Among 32-bit
+    targets that gives 16 for i386 (2.26+), 32-bit PowerPC (128-bit long
+    double; 2.26+, earlier releases kept 8 for ABI compatibility) and RV32
+    (128-bit long double); every other target uses ``2 * SIZE_SZ``.
+    """
+    return _default_alignment(bv, ptrsize, glibc_version)[0]
+
+
+def _default_alignment(bv: Any, ptrsize: int, glibc_version: Tuple[int, int]) -> Tuple[int, str]:
+    if ptrsize == 4:
+        name = _arch_name(bv)
+        if name in ("x86", "i386", "i686") and glibc_version >= (2, 26):
+            return 16, f"default for {name} with glibc 2.26+"
+        if (name.startswith("ppc") or name.startswith("powerpc")) and "64" not in name and glibc_version >= (2, 26):
+            return 16, f"default for 32-bit PowerPC ({name}) with glibc 2.26+: 128-bit long double"
+        if name.startswith("rv32") or name.startswith("riscv32"):
+            return 16, f"default for RV32 ({name}): 128-bit long double"
+    return 2 * ptrsize, "default: twice the pointer size"
+
+
+def setting(key: str, kind: str, default: Any, bv: Any = None, settings: Any = None) -> Any:
+    """Read one setting, falling back to ``default`` when it is not registered."""
+    store = settings if settings is not None else binaryninja.Settings()
+    if not store.contains(key):
+        return default
+    if kind == "bool":
+        return bool(store.get_bool(key, bv))
+    if kind == "int":
+        return int(store.get_integer(key, bv))
+    return str(store.get_string(key, bv))
+
+
+def _clamp(value: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, value))
+
+
+def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS) -> Iterator[int]:
+    finder = getattr(bv, "find_next_data", None)
+    if not callable(finder):
+        return
+    position = int(getattr(bv, "start", 0) or 0)
+    end = int(getattr(bv, "end", 0) or 0)
+    for _ in range(limit):
+        try:
+            found = finder(position, marker)
+        except Exception:  # a failed search simply finds nothing
+            return
+        if found is None or not isinstance(found, int) or found < position or (end and found >= end):
+            return
+        yield found
+        position = found + 1
+
+
+def detect_glibc_version(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
+    """glibc version announced in the view (libc banner, else a ``libc-2.NN.so`` file name)."""
+    for marker, parse, what in ((BANNER_MARKER, version_from_banner, "libc banner"),
+                                (LIBC_PATH_MARKER, version_from_path, "libc file name")):
+        for addr in _hits(bv, marker):
+            try:
+                data = bytes(bv.read(addr, 256) or b"")
+            except Exception:
+                continue
+            version = parse(data)
+            if version is not None:
+                return version, f"{what} at {addr:#x}"
+    return None
+
+
+def _session_key(bv: Any) -> Optional[int]:
+    session = getattr(getattr(bv, "file", None), "session_id", None)
+    return session if isinstance(session, int) and not isinstance(session, bool) else None
+
+
+def _view_extent(bv: Any) -> Tuple[int, int, int]:
+    """A cheap fingerprint of the view's mapped extent: start, end and segment count."""
+    def number(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    try:
+        segments = len(list(getattr(bv, "segments", None) or []))
+    except Exception:  # an unreadable segment list counts as none
+        segments = 0
+    return number(getattr(bv, "start", 0)), number(getattr(bv, "end", 0)), segments
+
+
+def detect_glibc_version_cached(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
+    """:func:`detect_glibc_version`, searched once per view session (for the interactive chunk view).
+
+    The search runs again when the view's mapped extent (start, end or
+    number of segments) changed since the cached result, so a banner mapped
+    in later (a new segment, a loaded file) is found without reopening the
+    view; that includes an earlier "nothing found" result.
+    """
+    key = _session_key(bv)
+    extent = _view_extent(bv)
+    cached = _DETECTED.get(key) if key is not None else None
+    if cached is not None and cached[0] == extent:
+        return cached[1]
+    found = detect_glibc_version(bv)
+    if key is not None:
+        _DETECTED.pop(key, None)  # re-inserted last: the newest entry is evicted last
+        _DETECTED[key] = (extent, found)
+        while len(_DETECTED) > DETECTION_CACHE_LIMIT:
+            _DETECTED.pop(next(iter(_DETECTED)))
+    return found
+
+
+def options_from_settings(
+    bv: Any,
+    settings: Any = None,
+    *,
+    detect: bool = True,
+    detector: Optional[Callable[[Any], Optional[Tuple[Tuple[int, int], str]]]] = None,
+) -> AnalysisOptions:
+    """Build :class:`~.core.analysis.AnalysisOptions` from the view and the ``heaplens.*`` settings.
+
+    With ``detect`` and ``heaplens.glibcVersion`` ``auto`` the version is
+    searched for in the view with ``detector`` (default
+    :func:`detect_glibc_version`).
+    """
+    ptrsize = view_pointer_size(bv)
+    endian = view_endianness(bv)
+    notes: List[str] = []
+    text = setting("heaplens.glibcVersion", "str", "auto", bv, settings).strip()
+    version = DEFAULT_GLIBC
+    trust = False
+    source = (f"default {format_glibc_version(DEFAULT_GLIBC)}: no version string was found in the view; set "
+              f"heaplens.glibcVersion to fix it")
+    if text and text.lower() != "auto":
+        try:
+            version = parse_glibc_version(text)
+            trust, source = True, SETTING_VERSION_SOURCE
+        except ParseError as exc:
+            message = (f"heaplens.glibcVersion {text!r} is not a glibc version ({exc}); the version was detected "
+                       f"instead")
+            binaryninja.log_warn(f"Heap Lens: {message}")
+            notes.append(message)
+    if not trust and detect:
+        found = (detector or detect_glibc_version)(bv)
+        if found is not None:
+            version, where = found
+            trust, source = True, where
+    mode = setting("heaplens.safeLinking", "str", "auto", bv, settings).strip().lower()
+    safe_linking = {"on": True, "off": False}.get(mode)
+    alignment = setting("heaplens.mallocAlignment", "int", 0, bv, settings)
+    alignment_source = "setting heaplens.mallocAlignment"
+    if alignment:
+        try:
+            HeapParams(ptrsize=ptrsize, malloc_alignment=alignment)
+        except ParseError as exc:
+            message = f"heaplens.mallocAlignment {alignment} is invalid ({exc}); the architecture default is used"
+            binaryninja.log_warn(f"Heap Lens: {message}")
+            notes.append(message)
+            alignment = 0
+    if not alignment:
+        alignment, alignment_source = _default_alignment(bv, ptrsize, version)
+    max_chunks = _clamp(setting("heaplens.maxChunks", "int", 100_000, bv, settings), 1, MAX_CHUNKS_LIMIT)
+    max_chain = _clamp(setting("heaplens.maxChainLength", "int", 100_000, bv, settings), 1, MAX_CHAIN_LIMIT)
+    tcache_bins = setting("heaplens.tcacheBins", "int", 0, bv, settings)
+    tcache_count = setting("heaplens.tcacheCount", "int", 0, bv, settings)
+    page_size = setting("heaplens.pageSize", "int", DEFAULT_PAGE_SIZE, bv, settings)
+    try:
+        page_size = check_page_size(page_size)
+    except ParseError as exc:
+        notes.append(f"heaplens.pageSize {page_size} is invalid ({exc}); 4096 is used")
+        page_size = DEFAULT_PAGE_SIZE
+    heap_max = setting("heaplens.heapMaxSize", "int", 0, bv, settings)
+    if heap_max and (heap_max < (1 << 16) or heap_max & (heap_max - 1)):
+        notes.append(f"heaplens.heapMaxSize {heap_max:#x} is not a power of two of at least 64 KiB; the default is "
+                     f"used")
+        heap_max = 0
+    return AnalysisOptions(
+        ptrsize=ptrsize,
+        endian=endian,
+        glibc_version=version,
+        malloc_alignment=alignment,
+        safe_linking=safe_linking,
+        max_chunks=max_chunks,
+        max_chain=max_chain,
+        tcache_bins=_clamp(tcache_bins, 1, TCACHE_BINS_LIMIT) if tcache_bins > 0 else None,
+        tcache_count=_clamp(tcache_count, 1, TCACHE_COUNT_LIMIT) if tcache_count > 0 else None,
+        page_size=page_size,
+        heap_max_size=heap_max or None,
+        trust_version=trust,
+        version_source=source,
+        alignment_source=alignment_source,
+        setting_notes=tuple(notes),
+    )
+
+
+# ---------------------------------------------------------------------------
+# reading memory
+# ---------------------------------------------------------------------------
+
+
+def readable_span(bv: Any, addr: int) -> Optional[Tuple[int, int]]:
+    """``(start, end)`` of the readable segment holding ``addr``.
+
+    Views without segments (raw files) use the whole view range.
+    """
+    if not isinstance(addr, int) or addr < 0:
+        return None
+    segments = list(getattr(bv, "segments", None) or [])
+    if segments:
+        segment = bv.get_segment_at(addr)
+        if segment is None or not segment.readable:
+            return None
+        return int(segment.start), int(segment.end)
+    start, end = int(bv.start), int(bv.end)
+    if start <= addr < end:
+        return start, end
+    return None
+
+
+def readable_spans(bv: Any) -> List[Tuple[int, int]]:
+    """Every readable segment of the view (the whole view range when it has no segments)."""
+    segments = list(getattr(bv, "segments", None) or [])
+    if segments:
+        return [(int(segment.start), int(segment.end)) for segment in segments if segment.readable]
+    start, end = int(bv.start), int(bv.end)
+    return [(start, end)] if end > start else []
+
+
+def view_memory(bv: Any, *, max_bytes: int = DEFAULT_MAX_READ) -> PagedMemory:
+    """Demand-paged memory over every readable segment of ``bv`` (at most ``max_bytes`` read)."""
+
+    def fetch(addr: int, size: int) -> bytes:
+        return bytes(bv.read(addr, size) or b"")
+
+    return PagedMemory(readable_spans(bv), fetch, page_size=4096, max_bytes=max(0, int(max_bytes)))
+
+
+def read_memory(bv: Any, spans: Sequence[Tuple[int, int]], *, max_bytes: int = DEFAULT_MAX_READ) -> Memory:
+    """Read ``(start, end)`` spans from the view into a :class:`~.core.memory.Memory` (eager, for tools and tests).
+
+    At most ``max_bytes`` are read in total; short reads keep what the view
+    returned.
+    """
+    regions: List[Tuple[int, bytes]] = []
+    budget = max(0, int(max_bytes))
+    for start, end in spans:
+        if budget <= 0:
+            break
+        length = min(end - start, budget)
+        if length <= 0:
+            continue
+        data = bytes(bv.read(start, length) or b"")[:length]
+        budget -= len(data)
+        if data:
+            regions.append((start, data))
+    return Memory(regions)
+
+
+def _symbol(bv: Any, names: Sequence[str]) -> Optional[int]:
+    for name in names:
+        symbol = bv.get_symbol_by_raw_name(name)
+        if symbol is None:
+            matches = bv.get_symbols_by_name(name)
+            symbol = matches[0] if matches else None
+        if symbol is not None:
+            return int(symbol.address)
+    return None
+
+
+def find_main_arena(bv: Any) -> Optional[int]:
+    """Address of the ``main_arena`` symbol, if the view has it."""
+    return _symbol(bv, ARENA_SYMBOLS)
+
+
+def find_mp(bv: Any) -> Optional[int]:
+    """``mp_`` (``struct malloc_par``): the ``heaplens.mpAddress`` setting, else the symbol."""
+    text = setting("heaplens.mpAddress", "str", "", bv)
+    if text.strip():
+        value = parse_address_text(text)
+        if value is not None:
+            return value
+        binaryninja.log_warn(f"Heap Lens: ignoring invalid heaplens.mpAddress {text!r}")
+    return _symbol(bv, MP_SYMBOLS)
+
+
+def find_global_max_fast(bv: Any) -> Optional[int]:
+    """Address of the ``global_max_fast`` variable, if the view has the symbol."""
+    return _symbol(bv, GLOBAL_MAX_FAST_SYMBOLS)
+
+
+def parse_address_text(text: str) -> Optional[int]:
+    """Parse ``"0x7ffff7e19c80"``/decimal text; ``None`` for empty or invalid input."""
+    value = (text or "").strip().replace("_", "").replace("`", "")
+    if not value:
+        return None
+    try:
+        number = int(value, 16) if value.lower().startswith("0x") else int(value, 10)
+    except ValueError:
+        return None
+    return number if 0 <= number <= (1 << 64) - 1 else None
+
+
+def arena_setting(bv: Any) -> Optional[int]:
+    """The ``heaplens.arenaAddress`` setting, when it holds a valid address."""
+    text = setting("heaplens.arenaAddress", "str", "", bv)
+    if text.strip():
+        value = parse_address_text(text)
+        if value is not None:
+            return value
+        binaryninja.log_warn(f"Heap Lens: ignoring invalid heaplens.arenaAddress {text!r}")
+    return None
+
+
+ARENA_PROMPT = ("main_arena was not found in this view. Enter the address of the malloc_state (for example "
+                "main_arena), or cancel to continue without an arena")
+
+
+def resolve_arena_address(bv: Any, *, prompt: bool = True, prompt_text: str = ARENA_PROMPT) -> Optional[int]:
+    """Arena to analyse: the ``heaplens.arenaAddress`` setting, the ``main_arena`` symbol, or a prompt."""
+    value = arena_setting(bv)
+    if value is not None:
+        return value
+    found = find_main_arena(bv)
+    if found is not None or not prompt:
+        return found
+    answer = binaryninja.get_address_input(prompt_text, "Heap Lens")
+    return int(answer) if isinstance(answer, int) and answer >= 0 else None
+
+
+def looks_like_thread_heap(bv: Any, addr: int, options: Optional[AnalysisOptions] = None) -> bool:
+    """True when ``addr`` belongs to a thread-arena heap (``heap_info`` there, or a NON_MAIN_ARENA chunk)."""
+    try:
+        opts = options if options is not None else options_from_settings(bv, detect=False)
+        params = opts.params
+        reader = ByteReader(view_memory(bv, max_bytes=1 << 20), params.ptrsize, params.endian)
+        heap_max = opts.heap_max_size or params.default_heap_max_size
+        info = read_heap_info(reader, params, heap_for_ptr(addr, heap_max))
+        plausible = info.struct_size < info.size <= heap_max and info.ar_ptr != 0 and reader.contains(info.ar_ptr, 8)
+        if plausible and addr == info.addr:
+            return True
+        if reader.contains(addr, 2 * params.ptrsize):
+            chunk = core_read_chunk(reader, addr)
+            return plausible and chunk.non_main_arena and not chunk.is_mmapped
+    except (ParseError, ValueError):
+        return False
+    return False
+
+
+MAX_TOP_HITS = 32
+DISCOVERY_MAX_CHUNKS = 50_000
+"""Chunks walked to find the top chunk when looking for the arena (in the background task)."""
+
+
+def find_arena_for_heap(bv: Any, heap_start: int, options: Optional[AnalysisOptions] = None, *,
+                        progress: Optional[Callable[[str], object]] = None) -> Optional[Tuple[int, str]]:
+    """Find the main arena of the heap at ``heap_start`` without symbols.
+
+    The heap is walked without an arena; its last chunk, which ends at the
+    end of the readable heap, is the top chunk, and ``main_arena.top`` holds
+    its address.  That pointer value is searched for in the view, and each
+    place it is stored is tried as the ``top`` field of a ``malloc_state``
+    whose empty bins link to themselves.  Returns ``(arena, description)``.
+    ``progress`` is told the stage, every few thousand chunks and after every
+    search hit; when it returns a false value
+    :class:`~.core.errors.AnalysisCancelled` is raised.
+    """
+    ticker = as_ticker(progress)
+    ticker.report("looking for the arena: walking the heap to its top chunk")
+    try:
+        opts = options if options is not None else options_from_settings(bv, detect=False)
+        params = opts.params
+        memory = view_memory(bv, max_bytes=64 << 20)
+        reader = ByteReader(memory, params.ptrsize, params.endian)
+        start = heap_start
+        if start % 4096 == 0 and params.misaligned_chunk(start):
+            start = params.first_chunk_at(start)
+        walk = walk_heap(reader, params, start, max_chunks=min(opts.max_chunks, DISCOVERY_MAX_CHUNKS),
+                         progress=ticker)
+        if walk.status != WALK_END or not walk.chunks:
+            return None
+        top = walk.chunks[-1].addr
+        bounds = memory.region_bounds(start)
+        pattern = top.to_bytes(params.ptrsize, params.endian)
+        ticker.report(f"looking for the arena: searching the view for the top chunk pointer {top:#x}")
+        hits = []
+        for count, hit in enumerate(_hits(bv, pattern, limit=MAX_TOP_HITS), 1):
+            ticker.report(f"looking for the arena: {count} place(s) hold {top:#x}")
+            if bounds is None or not bounds[0] <= hit < bounds[1]:
+                hits.append(hit)
+        found = locate_arena_by_top(reader, params, top, hits)
+    except (ParseError, ValueError):
+        return None
+    if found is None:
+        return None
+    addr, layout, score = found
+    return addr, (f"found at {addr:#x}: its top field points at this heap's top chunk {top:#x} and {score} of its "
+                  f"bins are empty (glibc {format_glibc_version(layout.glibc_version)} layout)")
+
+
+def read_chunk(bv: Any, addr: int) -> Chunk:
+    """Parse the chunk header at ``addr`` straight from the view."""
+    ptrsize = view_pointer_size(bv)
+    data = bytes(bv.read(addr, 2 * ptrsize) or b"")
+    return parse_chunk(data, 0, ptrsize, base=addr, endian=view_endianness(bv))
+
+
+def _plain_int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _tcache_key_hint(bv: Any) -> Optional[int]:
+    for stored in (load_report(bv), load_inspection(bv)):
+        value = _plain_int(stored.get("tcache_key")) if stored is not None else None
+        if value is not None:
+            return value
+    return None
+
+
+@dataclass(frozen=True)
+class StoredLayout:
+    """The target layout the last stored analysis used (after its own detection and corrections)."""
+
+    glibc_version: Tuple[int, int]
+    malloc_alignment: int
+    safe_linking: Optional[bool]
+    tcache_bins: Optional[int]
+    source: str
+    # the glibc version and its source the analysis was started with (before its corrections);
+    # None for a report stored by an older version of the plugin
+    requested: Optional[Tuple[Tuple[int, int], str]] = None
+
+
+def stored_layout(bv: Any, ptrsize: int, endian: str) -> Optional[StoredLayout]:
+    """glibc version, ``MALLOC_ALIGNMENT``, safe-linking mode and tcache bins of the stored report.
+
+    For an all-arenas report the first (main) arena's values are used.
+    ``None`` when no report is stored, when it describes another pointer
+    size or byte order, or when its values are missing or invalid.
+    """
+    stored = load_report(bv)
+    entry: Any = stored
+    if stored is not None and stored.get("kind") == "arenas":
+        arenas = stored.get("arenas")
+        entry = arenas[0] if isinstance(arenas, list) and arenas else None
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("ptrsize", ptrsize) != ptrsize or entry.get("endian", endian) != endian:
+        return None
+    text, alignment = entry.get("glibc"), _plain_int(entry.get("malloc_alignment"))
+    if not isinstance(text, str) or alignment is None:
+        return None
+    try:
+        params = HeapParams(ptrsize=ptrsize, endian=endian, glibc_version=parse_glibc_version(text),
+                            malloc_alignment=alignment)
+    except ParseError:
+        return None
+    safe = entry.get("safe_linking")
+    bins = _plain_int(entry.get("tcache_bins"))
+    source = entry.get("glibc_source")
+    requested: Optional[Tuple[Tuple[int, int], str]] = None
+    asked, asked_source = entry.get("requested_glibc"), entry.get("requested_glibc_source")
+    if isinstance(asked, str) and isinstance(asked_source, str):
+        try:
+            requested = parse_glibc_version(asked), asked_source
+        except ParseError:
+            requested = None
+    return StoredLayout(
+        glibc_version=params.glibc_version,
+        malloc_alignment=params.malloc_alignment,
+        safe_linking=safe if isinstance(safe, bool) else None,
+        tcache_bins=bins if bins is not None and 1 <= bins <= TCACHE_BINS_LIMIT else None,
+        source=source if isinstance(source, str) else "",
+        requested=requested,
+    )
+
+
+def setting_changed_since(opts: AnalysisOptions, layout: StoredLayout) -> bool:
+    """True when ``heaplens.glibcVersion`` names a version the stored analysis was not started with.
+
+    That is an explicit setting made or changed after the last analysis; the
+    analysis' own corrections of a version it was given are kept otherwise.
+    """
+    if opts.version_source != SETTING_VERSION_SOURCE:
+        return False
+    if layout.requested is not None:
+        version, source = layout.requested
+    else:  # an older report: only what it ended up using is known
+        version, source = layout.glibc_version, layout.source
+    return not (source == SETTING_VERSION_SOURCE and version == opts.glibc_version)
+
+
+def chunk_view_options(bv: Any, settings: Any = None) -> Tuple[AnalysisOptions, str]:
+    """Options for the chunk view and a description of where its layout came from.
+
+    The layout of the last stored analysis (its detected or corrected glibc
+    version, ``MALLOC_ALIGNMENT``, safe-linking mode and tcache bin count) is
+    reused, unless ``heaplens.glibcVersion`` was set to another version
+    after that analysis.  Without one, the ``heaplens.glibcVersion`` setting
+    or the version string in the view (searched once per session) decides.
+    """
+    opts = options_from_settings(bv, settings, detect=False)
+    layout = stored_layout(bv, opts.ptrsize, opts.endian)
+    if layout is not None and setting_changed_since(opts, layout):
+        return opts, (f"glibc version: {opts.version_source} ({format_glibc_version(opts.glibc_version)}), set "
+                      f"after the last analysis, which used glibc {format_glibc_version(layout.glibc_version)}; "
+                      f"run the analysis again to use its layout")
+    if layout is not None:
+        safe = layout.safe_linking if layout.safe_linking is not None else opts.safe_linking
+        opts = replace(opts, glibc_version=layout.glibc_version, malloc_alignment=layout.malloc_alignment,
+                       safe_linking=safe, tcache_bins=layout.tcache_bins or opts.tcache_bins, trust_version=True,
+                       version_source=layout.source or "the last analysis")
+        detail = f"; the analysis took the version from {layout.source}" if layout.source else ""
+        return opts, f"glibc version, MALLOC_ALIGNMENT and safe-linking of the last analysis{detail}"
+    if not opts.trust_version:
+        opts = options_from_settings(bv, settings, detector=detect_glibc_version_cached)
+    return opts, f"glibc version: {opts.version_source}; no analysis is stored for this view"
+
+
+def inspect_chunk_at(bv: Any, addr: int, *, user_pointer: bool = False,
+                     options: Optional[AnalysisOptions] = None) -> Tuple[ChunkView, HeapParams]:
+    """:func:`~.core.chunkview.inspect_chunk` on the view.
+
+    Without ``options`` the layout comes from :func:`chunk_view_options`:
+    the last stored analysis, else the setting or the view's version string.
+    """
+    if options is not None:
+        opts, source = options, options.version_source
+    else:
+        opts, source = chunk_view_options(bv)
+    params = opts.params
+    reader = ByteReader(view_memory(bv, max_bytes=1 << 20), params.ptrsize, params.endian)
+    view = inspect_chunk(reader, params, addr, user_pointer=user_pointer, safe_linking=opts.safe_linking,
+                         tcache_key=_tcache_key_hint(bv), tcache_bins=opts.tcache_bins, page_size=opts.page_size,
+                         layout_source=source)
+    return view, params
+
+
+def tcache_from_selection(bv: Any, addr: int, options: Optional[AnalysisOptions] = None) -> Tuple[int, str]:
+    """The tcache struct for a selection: ``addr``, or ``addr + 2 * SIZE_SZ`` when ``addr`` is its chunk header."""
+    try:
+        opts = options if options is not None else options_from_settings(bv, detect=False)
+        params = opts.params
+        reader = ByteReader(view_memory(bv, max_bytes=1 << 16), params.ptrsize, params.endian)
+        if reader.contains(addr, 2 * params.ptrsize):
+            chunk = core_read_chunk(reader, addr)
+            sizes = {params.tcache_chunk_size(bins, width) for bins, width in ((64, 1), (64, 2), (76, 2))}
+            if chunk.size in sizes and not params.misaligned_chunk(addr):
+                return chunk.mem, (f"{addr:#x} is the header of a chunk of size {chunk.size:#x}; its user data "
+                                   f"{chunk.mem:#x} is used as the tcache_perthread_struct")
+    except (ParseError, ValueError):
+        pass
+    return addr, ""
+
+
+def analyze_view(
+    bv: Any,
+    *,
+    heap_start: Optional[int] = None,
+    arena_addr: Optional[int] = None,
+    tcache_addr: Optional[int] = None,
+    options: Optional[AnalysisOptions] = None,
+    max_bytes: int = DEFAULT_MAX_READ,
+    main_arena: Optional[int] = None,
+    mp_addr: Optional[int] = None,
+    global_max_fast_addr: Optional[int] = None,
+    discover: bool = False,
+    progress: Optional[Callable[[str], object]] = None,
+) -> HeapReport:
+    """Run :func:`~.core.analysis.analyze_heap` on demand-paged view memory.
+
+    ``main_arena``, ``mp_addr`` and ``global_max_fast_addr`` default to the
+    view's symbols.  Raises :class:`~.core.errors.ParseError` when the heap
+    start or tcache address is not readable at all.
+    """
+    opts = options if options is not None else options_from_settings(bv)
+    memory = view_memory(bv, max_bytes=max_bytes)
+    for name, addr in (("heap start", heap_start), ("tcache", tcache_addr)):
+        if addr is not None and not memory.contains(addr, 1):
+            raise ParseError(f"{name} {addr:#x} is not inside a readable segment of the view")
+    if main_arena is None:
+        main_arena = find_main_arena(bv)
+    if mp_addr is None:
+        mp_addr = find_mp(bv)
+    if global_max_fast_addr is None:
+        global_max_fast_addr = find_global_max_fast(bv)
+    return analyze_heap(memory, heap_start, arena_addr=arena_addr, tcache_addr=tcache_addr, options=opts,
+                        main_arena=main_arena, mp_addr=mp_addr, global_max_fast_addr=global_max_fast_addr,
+                        discover=discover, progress=progress)
+
+
+def analyze_view_arenas(
+    bv: Any,
+    main_arena: int,
+    *,
+    options: Optional[AnalysisOptions] = None,
+    max_bytes: int = DEFAULT_MAX_READ,
+    progress: Optional[Callable[[str], object]] = None,
+) -> ArenaSet:
+    """Run :func:`~.core.analysis.analyze_arenas` on demand-paged view memory."""
+    opts = options if options is not None else options_from_settings(bv)
+    memory = view_memory(bv, max_bytes=max_bytes)
+    if not memory.contains(main_arena, 1):
+        raise ParseError(f"main_arena {main_arena:#x} is not inside a readable segment of the view")
+    return analyze_arenas(memory, main_arena, options=opts, mp_addr=find_mp(bv),
+                          global_max_fast_addr=find_global_max_fast(bv), progress=progress)
+
+
+# ---------------------------------------------------------------------------
+# writing results back
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _undo_group(bv: Any) -> Iterator[None]:
+    transaction = getattr(bv, "undoable_transaction", None)
+    if callable(transaction):
+        with transaction():
+            yield
+        return
+    yield
+
+
+def _strip_marked(comment: str) -> List[str]:
+    return [line for line in (comment or "").splitlines() if not line.startswith(COMMENT_MARKER)]
+
+
+def _stored_addresses(bv: Any, key: str) -> List[int]:
+    try:
+        stored = bv.query_metadata(key)
+    except KeyError:
+        return []
+    if not isinstance(stored, list):
+        return []
+    return [value for value in stored if isinstance(value, int) and not isinstance(value, bool) and value >= 0]
+
+
+def _annotated_addresses(bv: Any) -> List[int]:
+    return _stored_addresses(bv, METADATA_ANNOTATED)
+
+
+@dataclass(frozen=True)
+class AnnotateResult:
+    """What :func:`annotate` changed: addresses commented, stale comments removed, tags added."""
+
+    annotated: int
+    removed: int
+    tagged: int
+
+    def __int__(self) -> int:
+        return self.annotated
+
+
+def _issue_lines(result: Result) -> Dict[int, List[str]]:
+    reports = result.reports if isinstance(result, ArenaSet) else (result,)
+    lines: Dict[int, List[str]] = {}
+    for report in reports:
+        for issue in report.issues:
+            lines.setdefault(issue.addr, []).append(f"{issue.severity.upper()} {issue.kind}: {issue.detail}")
+    return lines
+
+
+def _remove_tags(bv: Any, addr: int) -> None:
+    remover = getattr(bv, "remove_user_data_tags_of_type", None)
+    if callable(remover):
+        try:
+            remover(addr, TAG_TYPE)
+        except Exception:  # a missing tag type is not an error here
+            pass
+
+
+def is_partial(result: Result) -> bool:
+    """True for a result that walked no heap: a tcache-only inspection, or an arena whose heap was not found."""
+    return isinstance(result, HeapReport) and result.walk is None
+
+
+def _tag_texts(bv: Any, addr: int) -> List[str]:
+    getter = getattr(bv, "get_tags_at", None)
+    if not callable(getter):
+        return []
+    try:
+        tags = list(getter(addr) or [])
+    except Exception:  # unreadable tags are simply not merged
+        return []
+    return [str(tag.data) for tag in tags
+            if getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE and getattr(tag, "data", None)]
+
+
+def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool = True,
+             keep_previous: bool = False) -> AnnotateResult:
+    """Attach marked comments (and issue tags) for chunks and issues, in one undo action.
+
+    Existing user comments are kept.  Normally Heap Lens lines from an
+    earlier run are replaced, and removed at addresses the new result no
+    longer describes.  With ``keep_previous`` (used for results that walked
+    no heap, see :func:`is_partial`) nothing earlier is removed: the new lines
+    and issue texts are added next to the ones already there.
+    """
+    limit = max(0, int(max_comments))
+    if isinstance(result, ArenaSet):
+        items = annotations_for_set(result, max_items=limit)
+    else:
+        items = annotations_for(result, max_items=limit)
+    wanted = {addr for addr, _ in items}
+    issue_lines = _issue_lines(result) if tags else {}
+    previous = set(_annotated_addresses(bv))
+    previous_tags = set(_stored_addresses(bv, METADATA_TAGGED))
+    stale = [] if keep_previous else sorted(previous - wanted)
+    stale_tags = [] if keep_previous else sorted(previous_tags - set(issue_lines))
+    removed = tagged = 0
+    with _undo_group(bv):
+        for addr in stale:
+            current = bv.get_comment_at(addr) or ""
+            remaining = "\n".join(_strip_marked(current))
+            if remaining != current:
+                bv.set_comment_at(addr, remaining)
+                removed += 1
+        for addr in stale_tags:
+            _remove_tags(bv, addr)
+        for addr, lines in items:
+            marked = [f"{COMMENT_MARKER} {line}" for line in lines]
+            if keep_previous:
+                kept = (bv.get_comment_at(addr) or "").splitlines()
+                marked = [line for line in marked if line not in kept]
+                if not marked:
+                    continue
+            else:
+                kept = _strip_marked(bv.get_comment_at(addr))
+            kept.extend(marked)
+            bv.set_comment_at(addr, "\n".join(kept))
+        if issue_lines:
+            try:
+                if bv.get_tag_type(TAG_TYPE) is None:
+                    bv.create_tag_type(TAG_TYPE, TAG_ICON)
+                for addr, lines in sorted(issue_lines.items()):
+                    texts = _tag_texts(bv, addr) if keep_previous and addr in previous_tags else []
+                    texts.extend(line for line in lines if not any(line in text for text in texts))
+                    _remove_tags(bv, addr)
+                    bv.add_tag(addr, TAG_TYPE, "; ".join(texts), True)
+                    tagged += 1
+            except Exception as exc:  # tags are a convenience; comments are already written
+                binaryninja.log_warn(f"Heap Lens: could not add issue tags: {exc}")
+    annotated = wanted | previous if keep_previous else wanted
+    if annotated:
+        bv.store_metadata(METADATA_ANNOTATED, sorted(annotated))
+    else:
+        bv.remove_metadata(METADATA_ANNOTATED)
+    tag_addrs = (set(issue_lines) if tagged else set()) | (previous_tags if keep_previous else set())
+    if tag_addrs:
+        bv.store_metadata(METADATA_TAGGED, sorted(tag_addrs))
+    else:
+        bv.remove_metadata(METADATA_TAGGED)
+    return AnnotateResult(len(items), removed, tagged)
+
+
+def _typed_targets(result: Result) -> List[Tuple[int, str]]:
+    reports = result.reports if isinstance(result, ArenaSet) else (result,)
+    targets: List[Tuple[int, str]] = []
+    for report in reports:
+        if report.arena is not None:
+            targets.append((report.arena.addr, "malloc_state"))
+        if report.tcache is not None:
+            targets.append((report.tcache.addr, "tcache_perthread_struct"))
+        for region in report.heaps:
+            if region.heap_info is not None:
+                targets.append((region.heap_info.addr, "heap_info"))
+        if report.mp is not None:
+            targets.append((report.mp.addr, "malloc_par"))
+    return sorted(set(targets))
+
+
+def apply_types(bv: Any, result: Result) -> int:
+    """Define the glibc structure types and apply them at the arena, tcache, heap_info and mp_.
+
+    Types the view already has under these names (for example from libc's
+    debug information) are used as they are.  Returns the number of data
+    variables defined; failures are logged and leave the view unchanged.
+    """
+    first = result.reports[0] if isinstance(result, ArenaSet) else result
+    tcache = first.tcache
+    source = c_declarations(first.params, tcache_bins=tcache.nbins if tcache is not None else None,
+                            counts_size=tcache.counts_size if tcache is not None else None)
+    targets = _typed_targets(result)
+    if not targets:
+        return 0
+    try:
+        parsed = bv.parse_types_from_string(source)
+    except Exception as exc:
+        binaryninja.log_warn(f"Heap Lens: could not parse the glibc structure types: {exc}")
+        return 0
+    defined = 0
+    typed: List[int] = []
+    with _undo_group(bv):
+        for name, type_obj in dict(getattr(parsed, "types", {}) or {}).items():
+            if bv.get_type_by_name(name) is None:
+                bv.define_user_type(name, type_obj)
+        for addr, struct in targets:
+            try:
+                bv.define_user_data_var(addr, f"struct {struct}")
+            except Exception as exc:
+                binaryninja.log_warn(f"Heap Lens: could not apply struct {struct} at {addr:#x}: {exc}")
+                continue
+            typed.append(addr)
+            defined += 1
+    if typed:
+        bv.store_metadata(METADATA_TYPED, sorted(set(_stored_addresses(bv, METADATA_TYPED)) | set(typed)))
+    return defined
+
+
+@dataclass(frozen=True)
+class ClearResult:
+    comments: int
+    tags: int
+    types: int
+
+
+def clear_annotations(bv: Any) -> ClearResult:
+    """Remove every Heap Lens comment line, issue tag and applied structure (one undo action)."""
+    comments = tags = types = 0
+    addresses = _annotated_addresses(bv)
+    tagged = _stored_addresses(bv, METADATA_TAGGED)
+    typed = _stored_addresses(bv, METADATA_TYPED)
+    with _undo_group(bv):
+        for addr in addresses:
+            current = bv.get_comment_at(addr) or ""
+            remaining = "\n".join(_strip_marked(current))
+            if remaining != current:
+                bv.set_comment_at(addr, remaining)
+                comments += 1
+        for addr in tagged:
+            _remove_tags(bv, addr)
+            tags += 1
+        getter = getattr(bv, "get_data_var_at", None)
+        for addr in typed:
+            var = getter(addr) if callable(getter) else None
+            name = str(getattr(var, "type", "") or "")
+            if var is not None and any(name.startswith(f"struct {struct}") for struct in STRUCT_NAMES):
+                bv.undefine_user_data_var(addr)
+                types += 1
+    for key in (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED):
+        bv.remove_metadata(key)  # a no-op in Binary Ninja when the key is absent
+    return ClearResult(comments, tags, types)
+
+
+def result_to_dict(result: Result, *, max_items: int = 20_000) -> Dict[str, object]:
+    if isinstance(result, ArenaSet):
+        data = arena_set_to_dict(result, max_items=max_items)
+        reports = result.reports
+    else:
+        data = report_to_dict(result, max_items=max_items)
+        reports = (result,)
+    key = _tcache_key(reports)
+    if key is not None:
+        data["tcache_key"] = key
+    return data
+
+
+def _tcache_key(reports: Sequence[HeapReport]) -> Optional[int]:
+    """The key value tcache entries carry (for the chunk view), if the analysis saw one."""
+    for report in reports:
+        if report.tcache_key is not None:
+            return report.tcache_key
+    return None
+
+
+def has_heap_wide_report(bv: Any) -> bool:
+    """True when the stored report walked a heap (an all-arenas report, or one with chunks)."""
+    stored = load_report(bv)
+    if stored is None:
+        return False
+    chunks = _plain_int(stored.get("chunk_count"))
+    return stored.get("kind") == "arenas" or (chunks is not None and chunks > 0)
+
+
+def store_report(bv: Any, result: Result) -> bool:
+    """Save :func:`~.core.report.report_to_dict` (or the arena-set dictionary) as view metadata.
+
+    A result that walked no heap (:func:`is_partial`) does not replace a
+    stored heap-wide report: it is saved as ``heaplens.inspection`` next to
+    it, and ``True`` is returned.  Any other result replaces the report and
+    drops an earlier inspection (``False``).
+    """
+    data = result_to_dict(result)
+    if is_partial(result) and has_heap_wide_report(bv):
+        bv.store_metadata(METADATA_INSPECTION, data)
+        return True
+    bv.store_metadata(METADATA_REPORT, data)
+    bv.remove_metadata(METADATA_INSPECTION)  # a no-op in Binary Ninja when the key is absent
+    return False
+
+
+def _load(bv: Any, key: str) -> Optional[Dict[str, Any]]:
+    try:
+        stored = bv.query_metadata(key)
+    except KeyError:
+        return None
+    return stored if isinstance(stored, dict) else None
+
+
+def load_report(bv: Any) -> Optional[Dict[str, Any]]:
+    """The stored report dictionary, or ``None``."""
+    return _load(bv, METADATA_REPORT)
+
+
+def load_inspection(bv: Any) -> Optional[Dict[str, Any]]:
+    """The stored dictionary of the last inspection that walked no heap (kept beside the report), or ``None``."""
+    return _load(bv, METADATA_INSPECTION)
+
+
+def write_json(path: str, data: object) -> None:
+    """Write ``data`` as JSON to ``path`` (UTF-8)."""
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=1, sort_keys=True)
+        handle.write("\n")
+
+
+def show_report(bv: Any, title: str, markdown: str, plaintext: str = "") -> None:
+    """Show a Markdown report (plain text in headless sessions)."""
+    shower = getattr(bv, "show_markdown_report", None)
+    if callable(shower):
+        shower(title, markdown, plaintext or markdown)
+    else:
+        binaryninja.show_markdown_report(title, markdown, plaintext or markdown)
