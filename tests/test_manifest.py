@@ -93,13 +93,18 @@ def test_descriptions(manifest):
     for phrase in ("core dump", "Analyze Heap Starting Here", "Analyze Main Heap", "Analyze All Arenas",
                    "static executable"):
         assert phrase in long, phrase
+    # shown instead of the README by the Extension Manager: Markdown, and no relative links that would break there
+    assert len(long) >= 100 and "\n## Features\n" in long and "\n## Usage\n" in long
+    assert "](" not in long
+    assert not any(word in long.lower() for word in ("first ", "only tool", "best", "faster", "better"))
 
 
 def test_version(manifest):
     from heap_lens import __version__
 
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
     assert VERSION_RE.match(manifest["version"])
+    assert f'version = "{manifest["version"]}"' in _read("pyproject.toml")  # [project].version is a version spot
 
 
 def test_author_dependencies_and_minimum_version(manifest):
@@ -125,11 +130,41 @@ def test_root_files_exist():
 
 def test_gitignore_entries():
     entries = set(_read(".gitignore").split())
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= entries
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage",
+            "htmlcov/"} <= entries
+
+
+def test_gitattributes_forces_lf():
+    assert _read(".gitattributes") == "* text=auto eol=lf\n"
 
 
 def test_pytest_configuration():
     text = _read("pyproject.toml")
+    assert text.splitlines()[0] == "# Heap Lens is a Binary Ninja plugin, not an installable Python distribution."
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+    assert "branch = true" in text and "fail_under = 90" in text
+    assert 'include = ["heap_lens/core/*"]' in text
+
+
+def test_ci_matrix_and_release_workflow():
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+        assert runner in ci, runner
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "python -m coverage report" in ci
+    assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))
+
+
+def test_readme_has_no_attribution_or_byline():
+    readme = _read("README.md")
+    lowered = readme.lower()
+    for phrase in ("cla" + "ude", "anthro" + "pic", "generated " + "with", "co-authored" + "-by"):
+        assert phrase not in lowered, phrase
+    assert re.search(r"\bas an " + "ai\\b", lowered) is None
+    byline = re.compile(r"\bby\s+kazuma\b|^\s*author\s*:|\bcreated\s+by\b", re.IGNORECASE | re.MULTILINE)
+    assert byline.search(readme) is None
+    # the License section ends with the plain licence line and names no one (the copyright is in LICENSE)
+    assert readme.rstrip().endswith("\n\nMIT, see [LICENSE](LICENSE).")
+    assert "Kazuma Matsumoto" not in readme

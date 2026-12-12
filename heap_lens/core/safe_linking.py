@@ -1,14 +1,11 @@
 """glibc 2.32+ safe-linking ("pointer protection") of tcache and fastbin links.
 
-glibc ``malloc/malloc.c`` defines::
-
-    #define PROTECT_PTR(pos, ptr) \\
-      ((__typeof (ptr)) ((((size_t) pos) >> 12) ^ ((size_t) ptr)))
-    #define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
-
-where ``pos`` is the address the protected pointer is stored at (``&e->next``
-for tcache entries, ``&p->fd`` for fastbin chunks).  Bin heads in the arena
-and in ``tcache_perthread_struct`` are stored unprotected.
+As glibc's public ``malloc/malloc.c`` describes it (``PROTECT_PTR`` and
+``REVEAL_PTR``), a protected link is stored as ``(pos >> 12) XOR ptr``,
+where ``pos`` is the address the link itself is stored at (the ``next``
+field of a tcache entry, the ``fd`` field of a fastbin chunk); applying the
+same operation again reveals the pointer.  Bin heads in the arena and in
+``tcache_perthread_struct`` are stored unprotected.
 """
 
 from __future__ import annotations

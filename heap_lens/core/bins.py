@@ -27,7 +27,7 @@ holds ``num_slots[]`` (free slots left, counting down from
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .errors import ParseError
 from .memory import ByteReader, Memory, as_memory, check_endian, check_int
@@ -373,20 +373,24 @@ def _nextsize_check(
     if len(known) != len(entries) or not entries:
         return (), ()
     leaders = [entries[i] for i in range(len(entries)) if i == 0 or sizes[i] != sizes[i - 1]]
-    leader_set = set(leaders)
+    # Position of each leader in the ring, looked up in constant time: a linear search per
+    # leader would make the check quadratic when every chunk starts its own size group.
+    leader_pos: Dict[int, int] = {}
+    for i, leader in enumerate(leaders):
+        leader_pos.setdefault(leader, i)  # the first position, as leaders.index() would give
     count = len(leaders)
     for position, node in enumerate(entries):
         link = links[position]
         if link is None:
             continue
         fdn, bkn = link
-        if node not in leader_set:
+        if node not in leader_pos:
             if fdn or bkn:
                 errors.append((NEXTSIZE_FD if fdn else NEXTSIZE_BK, node,
                                f"{label}: chunk {node:#x} is not the first of its size {sizes[position]:#x} but has "
                                f"fd_nextsize {fdn:#x} and bk_nextsize {bkn:#x}; glibc keeps both NULL there"))
             continue
-        index = leaders.index(node)
+        index = leader_pos[node]
         want_fd = leaders[(index + 1) % count]
         want_bk = leaders[(index - 1) % count]
         for kind, name, value, want, back_offset, back_name in (
@@ -407,7 +411,7 @@ def _nextsize_check(
                         f"double-linked list (not small)' when the chunk is unlinked")
             else:
                 tail = f"{value:#x} points back, but it is not the {'next smaller' if kind == NEXTSIZE_FD else 'previous larger'} size group"
-            where = "" if value in leader_set else " (not a size-group leader of this bin)"
+            where = "" if value in leader_pos else " (not a size-group leader of this bin)"
             errors.append((kind, node, f"{label}: {name} of {node:#x} is {value:#x}{where}, expected {want:#x}; "
                                        f"{tail}"))
     ring: List[int] = []

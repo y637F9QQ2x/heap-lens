@@ -19,7 +19,7 @@ from heap_lens.core.params import NON_MAIN_ARENA, PREV_INUSE, HeapParams
 from heap_lens.core.safe_linking import protect_ptr
 
 HEAP_BASE_64 = 0x555555559000
-MAIN_ARENA_64 = 0x7FFFF7E19C80  # main_arena of Ubuntu 22.04's glibc 2.35 with libc at 0x7ffff7c00000
+MAIN_ARENA_64 = 0x7FFFF7E19C80  # a typical x86-64 main_arena address (libc data near the top of user space)
 HEAP_BASE_32 = 0x5655A000
 MAIN_ARENA_32 = 0xF7FA9780
 HEAP_SIZE = 0x21000

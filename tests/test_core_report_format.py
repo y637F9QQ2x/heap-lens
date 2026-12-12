@@ -79,8 +79,9 @@ def test_property_rows_describe_sources():
     scenario = standard_heap()
     options = AnalysisOptions(version_source="libc banner at 0x7000", alignment_source="default: twice the pointer size")
     params = scenario.params
+    mp_values = {"sbrk_base": scenario.mapping, "tcache_bins": 64, "tcache_count": 7}
     memory = Memory([(scenario.mapping, scenario.heap.to_bytes()), (scenario.arena.addr, scenario.builder.arena_bytes()),
-                     (0x7FFFF7E19000, encode_malloc_par({"sbrk_base": scenario.mapping, "tcache_count": 7}, params)),
+                     (0x7FFFF7E19000, encode_malloc_par(mp_values, params)),
                      (0x7FFFF7E1F000, (0x80).to_bytes(8, "little"))])
     report = analyze_heap(memory, scenario.base, arena_addr=scenario.arena.addr, options=options,
                           mp_addr=0x7FFFF7E19000, global_max_fast_addr=0x7FFFF7E1F000)
@@ -157,6 +158,47 @@ def test_stored_report_tolerates_malformed_data():
         format_stored_report([1, 2])
     with pytest.raises(ParseError):
         format_stored_report({}, max_chunks=-1)
+
+
+def test_issue_rows_are_capped_errors_first():
+    from dataclasses import replace
+
+    from heap_lens.core.checks import Issue
+
+    _, report = clean()
+    report = replace(report, issues=(Issue("chain_limit", 0x1000, "first warning", "warning"),
+                                     Issue("double_free", 0x2000, "the error"),
+                                     Issue("tcache_key_mismatch", 0x3000, "second warning", "warning")))
+    for text in (format_report(report, max_issues=1),
+                 format_stored_report(json.loads(json.dumps(report_to_dict(report))), max_issues=1)):
+        rows = [line for line in text.splitlines() if line.startswith(("| error |", "| warning |"))]
+        assert rows == [next(line for line in text.splitlines() if line.startswith("| error | double_free |"))]
+        assert "| ... | | | 2 more issue(s) not shown; export the report as JSON to see all |" in text
+        assert "Issues (3)" in text
+    everything = format_report(report)
+    assert everything.count("| warning |") == 2 and "more issue(s) not shown" not in everything
+    for render in (format_report, format_stored_report):
+        with pytest.raises(ParseError):
+            render(report if render is format_report else report_to_dict(report), max_issues=-1)
+    threads = thread_heaps()
+    with pytest.raises(ParseError):
+        format_arena_set(analyze_arenas(threads.memory(), threads.main.arena.addr), max_issues=-1)
+
+
+def test_stored_text_cannot_add_links_or_html():
+    import re
+
+    note = "[x](https://e.example) <b>y</b> `z`"
+    stored = {"notes": [note], "issues": [{"severity": "error", "kind": "[k](https://e.example)", "addr": 0x10,
+                                           "detail": "<img src=x>"}],
+              "bins": [{"label": "<i>l</i>", "size_class": "[s]", "status": "ok", "entries": [0x20], "count": 1}],
+              "chunks": [[0x30, 0x20, 1, "free: [t](https://e.example)"]], "chunk_count": 1}
+    linked = format_stored_report(stored, links=True)
+    assert re.search(r"(?<!\\)\]\(", linked.replace("](binaryninja://?expr=", "")) is None  # only address links
+    assert re.search(r"(?<!\\)[<>]", linked) is None and "\\`z\\`" in linked  # no raw HTML, no code span
+    assert "[0x10](binaryninja://?expr=0x10)" in linked and "[0x20](binaryninja://?expr=0x20)" in linked
+    plain = format_stored_report(stored)
+    assert note in plain and "<img src=x>" in plain  # the plain-text variant is unchanged
 
 
 def test_arena_set_rendering_and_annotations():

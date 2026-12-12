@@ -98,10 +98,10 @@ def test_registered_commands_run_through_the_loaded_copy():
         bv = bn.BinaryView(b"\x00" * 8 + (0x21).to_bytes(8, "little") + b"\x00" * 16, start=0x1000)
         command = next(c for c in bn.PluginCommand.registered if c.name.endswith("Show Chunk Header Here"))
         assert command.is_valid(bv, 0x1000) and not command.is_valid(None, 0x1000)
-        text = command.action(bv, 0x1000)
-        assert "| size | 0x20 (raw 0x21) |" in text
+        task = command.action(bv, 0x1000)  # the work runs in a background task (synchronous in the fake)
+        assert task.error is None and "| size | 0x20 (raw 0x21) |" in task.result
         remove = next(c for c in bn.PluginCommand.registered if c.name.endswith("Clear Annotations"))
-        assert remove.action(bv) == 0
+        assert remove.action(bv).result == 0
     finally:
         _unload(name)
 

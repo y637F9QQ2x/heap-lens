@@ -26,10 +26,12 @@ from heap_lens.core.bins import (
 )
 from heap_lens.core.checks import CHECK_KINDS, check_consistency
 from heap_lens.core.chunk import WALK_STATUSES, encode_chunk_header, parse_chunk, walk_chunks
+from heap_lens.core.chunkview import inspect_chunk
 from heap_lens.core.errors import ParseError
-from heap_lens.core.memory import Memory
+from heap_lens.core.heaps import arena_heaps, read_heap_info
+from heap_lens.core.memory import ByteReader, Memory
 from heap_lens.core.params import FLAG_NAMES, HeapParams, parse_glibc_version
-from heap_lens.core.report import annotations_for, format_report, report_to_dict
+from heap_lens.core.report import annotations_for, format_chunk_view, format_report, report_to_dict
 from heap_lens.core.safe_linking import demangle_ptr, detect_safe_linking, protect_ptr, reveal_ptr
 
 from synthetic_heap import standard_heap
@@ -412,6 +414,93 @@ def test_fuzz_memory_regions():
             assert mapped == (addr in reference)
             if mapped:
                 assert memory.read(addr, 1)[0] == reference[addr]
+
+
+HEAP_INFO_KINDS = {"heap_info_unreadable", "heap_info_mismatch", "heap_info_cycle"}
+
+
+def test_fuzz_heap_info_and_arena_heaps():
+    """Random and planted heap_info images: read_heap_info raises only ParseError, arena_heaps never raises."""
+    r = rng()
+    parsed = 0
+    for _ in range(ITERATIONS):
+        ptrsize = r.choice((4, 8))
+        endian = r.choice(("little", "big"))
+        params = HeapParams(ptrsize=ptrsize, endian=endian, glibc_version=r.choice(((2, 31), (2, 35), (2, 43))))
+        mask = (1 << (8 * ptrsize)) - 1
+        heap_max = r.choice((0x10000, 0x100000, 0x4000000))
+        heaps = [heap_max * (1 + index) for index in range(r.randrange(1, 4))]
+        arena = heaps[0] + params.heap_info_size
+        regions = []
+        for heap in heaps:
+            words = []
+            for _ in range(r.choice((0, 1, 2, 4, 5, 6, 16))):  # short images are truncated heap_info
+                roll = r.random()
+                if roll < 0.25:
+                    words.append(r.choice(heaps) + r.randrange(0, 0x100, ptrsize))  # an aligned pointer into it
+                elif roll < 0.4:
+                    words.append(r.choice(heaps + [0]))  # a prev link
+                elif roll < 0.5:
+                    words.append(arena)
+                elif roll < 0.7:
+                    words.append(r.choice((0, 0x1000, 0x21000, heap_max, heap_max + 1, heap_max * 2)))
+                else:
+                    words.append(r.getrandbits(8 * ptrsize))
+            data = b"".join((word & mask).to_bytes(ptrsize, endian) for word in words) + r.randbytes(r.randrange(0, 64))
+            regions.append((heap, data))
+        reader = ByteReader(Memory(regions), ptrsize, endian)
+        for heap in heaps:
+            try:
+                info = read_heap_info(reader, params, heap)
+            except ParseError:
+                continue
+            parsed += 1
+            assert info.addr == heap and info.struct_size == params.heap_info_size
+            assert (info.pagesize is None) == (not params.heap_info_has_pagesize)
+        top = r.choice(heaps) + r.randrange(0, heap_max, 8) if r.random() < 0.9 else r.getrandbits(8 * ptrsize)
+        max_heaps = r.choice((1, 2, 4096))
+        found, problems = arena_heaps(reader, params, r.choice((arena, heaps[0])), top & mask, heap_max,
+                                      max_heaps=max_heaps)
+        assert len(found) <= max_heaps
+        assert all(kind in HEAP_INFO_KINDS and isinstance(detail, str) for kind, _, detail in problems)
+        assert all(region.heap_info is not None and region.start >= region.heap_info.addr for region in found)
+    assert parsed > 300
+
+
+def test_fuzz_inspect_chunk():
+    """Mutated chunk headers at aligned, misaligned and end-of-region addresses: only ParseError may escape."""
+    r = rng()
+    inspected = 0
+    for _ in range(ITERATIONS):
+        ptrsize = r.choice((4, 8))
+        endian = r.choice(("little", "big"))
+        params = HeapParams(ptrsize=ptrsize, endian=endian, glibc_version=r.choice(VERSIONS + [(2, 42), (2, 43)]))
+        mask = (1 << (8 * ptrsize)) - 1
+        base = r.choice((0x10000, 0x5655A000))
+        size = r.choice((0x40, 0x100, 0x400))
+        buf = bytearray(pointer_soup(r, base, size, ptrsize, endian))
+        for _ in range(r.randrange(0, 6)):  # plant headers: plausible sizes, mmapped and huge-page bits, garbage
+            offset = r.randrange(0, size, ptrsize)
+            value = r.choice((0x20, 0x21, 0x31, 0x290, 0x411, 0x1002, 0x2003, 0x7, r.getrandbits(8 * ptrsize)))
+            buf[offset:offset + ptrsize] = (value & mask).to_bytes(ptrsize, endian)
+        if r.random() < 0.2:
+            buf = buf[:r.randrange(0, len(buf) + 1)]  # truncated near the end of the region
+        reader = ByteReader(Memory.from_bytes(bytes(buf), base), ptrsize, endian)
+        aligned = base + r.randrange(0, size, 2 * ptrsize)
+        addr = r.choice((aligned, aligned, base + r.randrange(0, size), base + size - r.randrange(1, 4 * ptrsize),
+                         base - 8, 4, r.getrandbits(8 * ptrsize)))
+        user_pointer = r.random() < 0.5
+        try:
+            view = inspect_chunk(reader, params, max(0, addr) & mask, user_pointer=user_pointer,
+                                 safe_linking=r.choice((None, True, False)), tcache_key=r.choice((None, 0, base)),
+                                 tcache_bins=r.choice((None, 64, 76)), page_size=r.choice((4096, 0x10000)))
+        except ParseError:
+            continue
+        inspected += 1
+        assert view.chunk.addr == view.requested - (2 * ptrsize if user_pointer else 0)
+        assert view.free is None or view.next_chunk is not None
+        assert format_chunk_view(view, params).startswith(f"# Chunk at {view.chunk.addr:#x}")
+    assert inspected > 300
 
 
 def test_fuzz_glibc_version_strings():

@@ -10,6 +10,12 @@ disagree with each other, in the spirit of glibc's own integrity checks.
 A static executable or library on disk has no heap: the commands need a view
 of a running or dumped process.
 
+## Installation
+
+Install Heap Lens from the Extension Manager
+(**Plugins > Manage Extensions**), or clone this repository into the Binary
+Ninja user plugins folder.
+
 ## Which address do I select?
 
 Each command that works on an address expects a particular one:
@@ -40,20 +46,24 @@ All commands are under **Plugins > Heap Lens**:
 
 | Command | What it does |
 |---|---|
-| Analyze Heap Starting Here | Walks the heap whose first chunk (or thread-heap `heap_info`) is selected, with its arena, tcache and every free list, and reports every issue. The arena is the `heaplens.arenaAddress` setting, else the `heap_info.ar_ptr` of a thread heap, else the `main_arena` symbol, else the `malloc_state` whose `top` points at this heap's top chunk, else you are asked (cancel to analyse without an arena; the report then says which lists were not walked). For a thread arena every heap of the arena is walked, following `heap_info.prev`. |
+| Analyze Heap Starting Here | Walks the heap whose first chunk (or thread-heap `heap_info`) is selected, with its arena, tcache and every free list, and reports every issue. The arena is the `heap_lens.arenaAddress` setting, else the `heap_info.ar_ptr` of a thread heap, else the `main_arena` symbol, else the `malloc_state` whose `top` points at this heap's top chunk, else you are asked (cancel to analyse without an arena; the report then says which lists were not walked). For a thread arena every heap of the arena is walked, following `heap_info.prev`. |
 | Analyze Main Heap | Finds `main_arena` (setting, symbol or prompt), locates its heap from `mp_.sbrk_base`, from the top chunk end minus `system_mem`, or from the segment that holds the top chunk, and analyses it. The report says which method found the start. |
 | Analyze All Arenas | Follows `main_arena.next` through every arena (with a cycle guard) and analyses each one with all of its heaps, in one report with a summary table. |
 | Inspect Arena (malloc_state) Here | Decodes the selected `malloc_state`, walks its fastbins and bins and the heap(s) it owns. |
 | Inspect tcache_perthread_struct Here | Decodes the selected tcache struct and walks its bins. |
-| Show Chunk Header Here | Shows one chunk: header and flags, `fd`/`bk` (and the safe-linking revealed `next`), `fd_nextsize`/`bk_nextsize` for large sizes, the tcache `key`, the next chunk's `PREV_INUSE` (free or in use), the tcache, fastbin and bin the size maps to, and warnings for implausible headers. If the address looks like a user pointer, it says so. For an `IS_MMAPPED` chunk it shows the mapping `munmap_chunk()` would release and checks that it is page aligned (from glibc 2.43 the chunk size leaves out a trailing header and bit 0 of `prev_size` marks a huge-page mapping). The glibc version, `MALLOC_ALIGNMENT` and safe-linking mode are those of the last analysis of the view (including its corrections), unless `heaplens.glibcVersion` was set to another version after it; without one, the `heaplens.glibcVersion` setting or the libc banner in the view decides (searched once per session, again when the view's segments change). The view names the layout it used. |
+| Show Chunk Header Here | Shows one chunk: header and flags, `fd`/`bk` (and the safe-linking revealed `next`), `fd_nextsize`/`bk_nextsize` for large sizes, the tcache `key`, the next chunk's `PREV_INUSE` (free or in use), the tcache, fastbin and bin the size maps to, and warnings for implausible headers. If the address looks like a user pointer, it says so. For an `IS_MMAPPED` chunk it shows the mapping `munmap_chunk()` would release and checks that it is page aligned (from glibc 2.43 the chunk size leaves out a trailing header and bit 0 of `prev_size` marks a huge-page mapping). The glibc version, `MALLOC_ALIGNMENT` and safe-linking mode are those of the last analysis of the view (including its corrections), unless `heap_lens.glibcVersion` was set to another version after it; without one, the `heap_lens.glibcVersion` setting or the libc banner in the view decides (searched once per session, again when the view's segments change). The view names the layout it used. |
 | Show Chunk for User Pointer Here | The same for the chunk whose user pointer is selected. |
 | Show Last Report | Shows the last report of this view again (the full report from this session, else the summary stored in the view's metadata). After an inspection that walked no heap, the heap-wide report before it is shown first, then the inspection. |
 | Export Last Report as JSON... | Saves the last report as JSON, without the item limits of the stored metadata when the analysis ran in this session. After an inspection that walked no heap, the heap-wide report is saved with the inspection under `last_inspection`. |
-| Clear Annotations | Removes every comment line, issue tag and applied structure Heap Lens added, in one undo action, and says how many it removed. |
+| Clear Annotations | Removes every comment line, issue tag and applied structure Heap Lens added, and the structure types it defined, in one undo action, and says how many it removed. |
 
-Analyses run as background tasks. The task shows the current stage and can be
-cancelled; a cancelled analysis stores and annotates nothing. Errors are shown
-in a message box as well as in the log.
+Analyses run as background tasks, one at a time per view: while one runs,
+another analysis of the same view is refused with a message. The task shows
+the current stage and can be cancelled; a cancelled analysis stores and
+annotates nothing. Show Chunk, Show Last Report, Export Last Report as JSON and
+Clear Annotations do their work in a background task too (the export asks for
+the file name first; a cancelled export writes no file). Errors are shown in a
+message box as well as in the log.
 
 ## The report
 
@@ -70,39 +80,53 @@ in a message box as well as in the log.
   header unreadable)`, or `in use, or in a fastbin` when no arena was walked)
   and the kinds of the issues at its address.
 - Addresses are links: clicking one navigates the view there.
-- The report is stored as view metadata (`heaplens.report`). Comments start
-  with `[heap-lens]` (for example `chunk size=0x20 flags=PREV_INUSE
+- The Markdown report lists at most 2000 issues (errors first) and 2000
+  chunks (500 per arena for Analyze All Arenas); Export Last Report as JSON
+  writes them all. An analysis keeps at most 10 000 issues of one kind (the
+  lowest addresses) and its notes say how many more were dropped.
+- The report is stored as view metadata (`heap_lens.report`); a stored report
+  that cannot be read, or that a newer Heap Lens wrote, is ignored. Comments
+  start with `[heap-lens]` (for example `chunk size=0x20 flags=PREV_INUSE
   state=free (tcache[0])`), existing comments are kept, comments from an
   earlier run at addresses the new result no longer describes are removed,
-  and every address with an issue gets a **Heap Lens issue** tag, so the Tags
-  sidebar lists them. All changes form one undo action.
+  and every annotated address with an issue (within `heap_lens.maxComments`)
+  gets a **Heap Lens issue** tag, so the Tags sidebar lists them. Comments
+  and issue tags form one undo action; with `heap_lens.applyTypes` the applied
+  structures form a second one.
 - An inspection that walks no heap (Inspect tcache_perthread_struct Here, or
   Inspect Arena when the arena's heap is not found) does not replace an
   earlier heap-wide analysis: its stored report, comments and tags are kept,
   the inspection's own are added beside them (stored as
-  `heaplens.inspection`), and its report says so. The next heap-wide
+  `heap_lens.inspection`), and its report says so. The next heap-wide
   analysis replaces both.
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `heaplens.glibcVersion` | `auto` | glibc version of the target (`2.17` to `2.44`). `auto` reads it from the libc banner or a `libc-2.NN.so` file name in the view; without one it starts from 2.35 and lets the malloc_state layout check and the tcache chunk size correct it. Set it per view (resource scope). An invalid stored value is reported in the report's notes. |
-| `heaplens.safeLinking` | `auto` | `auto` infers from the free lists (falling back to the version), `on` always demangles, `off` never does. |
-| `heaplens.mallocAlignment` | `0` | `MALLOC_ALIGNMENT` in bytes; 0 means glibc's default: 16 on 32-bit x86 and 32-bit PowerPC with glibc 2.26 or newer and on RV32, otherwise twice the pointer size. |
-| `heaplens.arenaAddress` | empty | Address of the arena to use (hex or decimal). Resource or project scope only, so it never leaks into other views. |
-| `heaplens.mpAddress` | empty | Address of `mp_` when the view has no `mp_` symbol (resource or project scope). |
-| `heaplens.pageSize` | `4096` | Page size of the target (16 KiB or 64 KiB on some aarch64 and ppc64 kernels); the top chunk must end on a page boundary. |
-| `heaplens.heapMaxSize` | `0` | `HEAP_MAX_SIZE` of thread heaps; 0 means 64 MiB on 64-bit and 1 MiB on 32-bit targets. |
-| `heaplens.tcacheBins` | `0` | Bins of `tcache_perthread_struct` for patched builds; 0 means 64 before glibc 2.42 and 76 since. |
-| `heaplens.tcacheCount` | `0` | Most entries per tcache bin (the `glibc.malloc.tcache_count` tunable); 0 reads `mp_.tcache_count`, else uses glibc's default (7, or 16 from 2.43). |
-| `heaplens.annotate` | on | Add `[heap-lens]` comments for chunks and issues. With the defaults every walked chunk header gets one, up to `heaplens.maxComments`. |
-| `heaplens.maxComments` | `10000` | Maximum number of addresses annotated per analysis: issue addresses first, then chunk headers in address order. |
-| `heaplens.tagIssues` | on | Add a **Heap Lens issue** tag at every address with an issue. |
-| `heaplens.applyTypes` | off | Define `malloc_state`, `tcache_perthread_struct`, `heap_info`, `malloc_par`, `malloc_chunk` and `tcache_entry` for the detected layout and apply them at the arena, tcache, `heap_info` headers and `mp_`. Types the view already has under these names (for example from libc debug information) are reused. Clear Annotations removes the applied data variables but keeps the types. |
-| `heaplens.maxChunks` | `100000` | Stop the chunk walk after this many chunks. |
-| `heaplens.maxChainLength` | `100000` | Stop walking one free list after this many entries. |
-| `heaplens.maxReadBytes` | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
+| `heap_lens.glibcVersion` | `auto` | glibc version of the target (`2.17` to `2.44`). `auto` reads it from the libc banner or a `libc-2.NN.so` file name in the view: a banner in a read-only segment (libc's own data) is used at once, version strings in writable memory only when they all agree; without a usable one it starts from 2.35 and lets the malloc_state layout check and the tcache chunk size correct it. Set it per view (resource scope). An invalid stored value is reported in the report's notes. |
+| `heap_lens.safeLinking` | `auto` | `auto` infers from the free lists (falling back to the version), `on` always demangles, `off` never does. |
+| `heap_lens.mallocAlignment` | `0` | `MALLOC_ALIGNMENT` in bytes; 0 means glibc's default: 16 on 32-bit x86 and 32-bit PowerPC with glibc 2.26 or newer and on RV32, otherwise twice the pointer size. |
+| `heap_lens.arenaAddress` | empty | Address of the arena to use (hex or decimal). Resource or project scope only, so it never leaks into other views. |
+| `heap_lens.mpAddress` | empty | Address of `mp_` when the view has no `mp_` symbol (resource or project scope). |
+| `heap_lens.pageSize` | `4096` | Page size of the target (16 KiB or 64 KiB on some aarch64 and ppc64 kernels); the top chunk must end on a page boundary. |
+| `heap_lens.heapMaxSize` | `0` | `HEAP_MAX_SIZE` of thread heaps; 0 means 64 MiB on 64-bit and 1 MiB on 32-bit targets. |
+| `heap_lens.tcacheBins` | `0` | Bins of `tcache_perthread_struct` for patched builds; 0 means 64 before glibc 2.42 and 76 since. |
+| `heap_lens.tcacheCount` | `0` | Most entries per tcache bin (the `glibc.malloc.tcache_count` tunable); 0 reads `mp_.tcache_count`, else uses glibc's default (7, or 16 from 2.43). |
+| `heap_lens.annotate` | on | Add `[heap-lens]` comments for chunks and issues. With the defaults every walked chunk header gets one, up to `heap_lens.maxComments`. |
+| `heap_lens.maxComments` | `10000` | Maximum number of addresses annotated per analysis: issue addresses first, then chunk headers in address order. |
+| `heap_lens.tagIssues` | on | Add a **Heap Lens issue** tag at every annotated address with an issue (within `heap_lens.maxComments`). |
+| `heap_lens.applyTypes` | off | Define `malloc_state`, `tcache_perthread_struct`, `heap_info`, `malloc_par`, `malloc_chunk` and `tcache_entry` for the detected layout and apply them at the arena, tcache, `heap_info` headers and `mp_`. Types the view already has under these names (for example from libc debug information) are reused and never changed. The types Heap Lens defined itself are redefined when the layout changes (for example after the glibc version was corrected), and Clear Annotations removes them together with the applied data variables. |
+| `heap_lens.maxChunks` | `100000` | Stop the chunk walk after this many chunks. The limit applies per command: Analyze All Arenas shares it among all arenas and stops when it is used up. |
+| `heap_lens.maxChainLength` | `100000` | Stop walking the free lists after this many entries in total (all tcache bins, fastbins and bins of one arena together); lists left over are not walked and the report says how many. Analyze All Arenas shares the limit among all arenas. |
+| `heap_lens.maxReadBytes` | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
+
+Release 1.0.0 named these settings `heaplens.<name>` and kept its view
+metadata under `heaplens.*`. Nothing is lost on upgrade: values saved under
+the old names (in the user settings, a project or a database) are copied to
+the new names when Heap Lens loads or first works on a view, and the stored
+report and the records of its comments, tags and types move to the
+`heap_lens.*` keys. The old settings entries are left in place.
 
 ## Supported glibc versions
 
@@ -129,14 +153,18 @@ corrects it and says so in the report's notes: the **malloc_state layout
 check** tries every layout (and, on 32-bit targets, both `MALLOC_ALIGNMENT`
 values) and keeps the one in which the empty bins link to themselves; the
 position of a thread arena after its `heap_info` tells the `heap_info`
-layouts apart; and the size of the tcache chunk tells the `counts[]` width and
-bin count.
+layouts apart; the size of the tcache chunk tells the `counts[]` width and
+bin count; and, when the version was not given, whether the tcache entries
+carry a key tells glibc 2.26-2.28 from 2.29. An `mp_` whose fields do not fit
+the version's layout is ignored, with a note.
 
-The test suite runs against heaps of real processes (Ubuntu builds of glibc;
-see `tests/fixtures/real/README.md`): glibc 2.23, 2.27, 2.31, 2.35, 2.39,
-2.42, 2.43 and 2.44 on x86-64, 2.23, 2.27, 2.35 and 2.43 on i386, and, under
-qemu-user, 2.35 and 2.43 on aarch64 and on big-endian s390x and 2.27, 2.35 and
-2.43 on 32-bit ARM. It compares the results with glibc's own `malloc_info()`.
+The tests build a whole synthetic process image for each layout
+(`tests/scene_heaps.py`, a small model of the allocator that replays one
+allocation pattern): glibc 2.17, 2.23, 2.26, 2.27, 2.31, 2.33, 2.35, 2.39,
+2.42, 2.43 and 2.44 on x86-64, 2.23, 2.27, 2.35 and 2.43 on i386, 2.35 and
+2.43 on aarch64 and on big-endian s390x, and 2.27, 2.35 and 2.43 on 32-bit
+ARM. Every free list, count and arena size Heap Lens reports is compared with
+the model's own account.
 
 ## Issue kinds
 
@@ -161,7 +189,7 @@ qemu-user, 2.35 and 2.43 on aarch64 and on big-endian s390x and 2.27, 2.35 and
 | `tcache_key_mismatch` | A tcache entry's `key` is not what `tcache_put` stores (glibc 2.29-2.33: the tcache struct address; 2.34+: the random key shared by all entries, never 0) (warning). |
 | `non_main_arena_mismatch` | `NON_MAIN_ARENA` disagrees with the owning arena: set on a main-arena chunk or bin entry (free() would look up a fake `heap_info`, House of Mind), or clear on an in-use or tcache/fastbin chunk of a thread arena. |
 | `mmapped_in_arena` | `IS_MMAPPED` is set on a chunk inside an arena heap or on a free-list entry (free() would call `munmap_chunk()`, calloc() would skip zeroing). |
-| `chain_limit` | A free list was longer than `heaplens.maxChainLength` (warning). |
+| `chain_limit` | The free lists held more entries than `heap_lens.maxChainLength` allows for all lists together: at the list whose walk stopped, and at the tcache or arena when further lists were not walked (warning). |
 | `orphan_bin_entry` | A free-list entry lies inside the walked heap but does not start a chunk (overlapping or fake chunk). |
 | `corrupted_region` | The chunk walk met a corrupted header and resumed at the next chunk it could trust (a free-list entry, the top chunk, `last_remainder`, or a run of valid headers found by scanning); the skipped range is reported. |
 | `arena_unreadable` | The arena could not be read. |
@@ -169,11 +197,11 @@ qemu-user, 2.35 and 2.43 on aarch64 and on big-endian s390x and 2.27, 2.35 and
 | `heap_unmapped` | The heap start is not readable. |
 | `heap_truncated` | The readable memory ends inside a chunk header, or a page is unreadable (warning). |
 | `chunk_overflow` | A chunk runs past the readable heap or over the top chunk. |
-| `chunk_limit` | The chunk walk hit `heaplens.maxChunks` (warning). |
+| `chunk_limit` | The chunk walk hit `heap_lens.maxChunks` (warning). |
 | `top_not_reached` | The walk ended inside the heap region without meeting the arena's top chunk (warning). |
 | `top_outside_heap` | The arena's top chunk lies outside every walked heap region. |
 | `corrupted_top_size` | The top chunk is larger than the arena's `system_mem` (House of Force) or below `MINSIZE` (error), or extends past the end of the readable heap (warning). |
-| `top_end_misaligned` | The top chunk does not end on a page boundary (`heaplens.pageSize`); sysmalloc() asserts it does, so the top size was overwritten (House of Orange). |
+| `top_end_misaligned` | The top chunk does not end on a page boundary (`heap_lens.pageSize`); sysmalloc() asserts it does, so the top size was overwritten (House of Orange). |
 | `arena_inconsistent` | The arena disagrees with itself (warnings unless noted): a `binmap` bit is clear for a non-empty bin, `have_fastchunks` (or `FASTCHUNKS_BIT`) says there are no fast chunks although a fastbin holds some, `system_mem` exceeds `max_system_mem`, `last_remainder` lies outside the heap, the `next` ring does not close, or `global_max_fast` is above the largest value `mallopt()` can set (error). |
 | `heap_info_unreadable` | A thread heap's `heap_info` could not be read. |
 | `heap_info_mismatch` | A `heap_info` names another arena or has an implausible size, `mprotect_size`, `pagesize` or `prev`. |
@@ -216,20 +244,51 @@ that returns a false value raises `AnalysisCancelled`.
 
 - Only glibc ptmalloc2 is understood; other allocators (jemalloc, musl, tcmalloc)
   are not.
-- The real-process fixtures cover x86-64, i386, aarch64, 32-bit ARM and
-  s390x. Other architectures (PowerPC, MIPS, RISC-V) use the same arithmetic
-  with their pointer size, byte order and `MALLOC_ALIGNMENT`, but are only
-  covered by synthetic tests.
+- The tests use synthetic heaps only. They follow glibc's public sources, but
+  no memory of a real process is distributed with Heap Lens, so a way in
+  which a particular distribution's build differs from those sources (a
+  backported patch, for example) is not covered. A heap that Heap Lens
+  misreads is very welcome as an issue report.
+- The whole-process scenes cover the layouts of x86-64, i386, aarch64, 32-bit
+  ARM and s390x. Other architectures (PowerPC, MIPS, RISC-V) use the same
+  arithmetic with their pointer size, byte order and `MALLOC_ALIGNMENT`, and
+  are covered by smaller synthetic tests.
 - Mmapped chunks are not enumerated, because no list references them; Show
   Chunk decodes one when selected.
 - When several threads share an arena, only one `tcache_perthread_struct` is
   walked (the arena's first chunk, or the first one found); the report lists
   the other candidates so they can be inspected one by one.
 - Safe-linking inference and the layout and tcache checks are heuristics; set
-  `heaplens.safeLinking`, `heaplens.glibcVersion` or `heaplens.mallocAlignment`
+  `heap_lens.safeLinking`, `heap_lens.glibcVersion` or `heap_lens.mallocAlignment`
   when they guess wrong.
 - The Binary Ninja glue is tested against a stub of the Binary Ninja API whose
   signatures are checked against the Python sources of a local installation.
+
+## Prior art
+
+Heap Lens owes a great deal to the people who documented and built tools for
+the glibc heap long before it, and we are grateful to them:
+
+- [pwndbg](https://github.com/pwndbg/pwndbg) (the pwndbg contributors, MIT
+  License): its `heap`, `bins`, `vis_heap_chunks`, `arena` and `tcache`
+  commands decode ptmalloc chunks, bins, arenas and the tcache in a live gdb
+  session.
+- [GEF](https://github.com/hugsy/gef) (hugsy and the GEF contributors, MIT
+  License): its `heap chunks`, `heap bins` and `heap arenas` commands do the
+  same in gdb.
+- [The GNU C Library](https://www.gnu.org/software/libc/) (the glibc
+  developers, LGPL-2.1-or-later): the public `malloc/malloc.c` and
+  `malloc/arena.c` sources and their comments describe every structure and
+  rule that Heap Lens checks.
+
+These projects are mature and cover far more than Heap Lens does; for live
+debugging they remain the natural choice. Heap Lens is a modest, partial
+helper for one situation: looking at a heap in memory that a Binary Ninja
+view already holds, such as a core dump, without a live gdb session.
+No code from these projects is used; this implementation follows the public
+glibc `malloc/malloc.c` and `malloc/arena.c` documentation.
+Heap Lens is not affiliated with or endorsed by pwndbg, GEF or the GNU
+project.
 
 ## Development
 
@@ -238,6 +297,16 @@ python -m pytest tests/
 python -m coverage run -m pytest tests/ && python -m coverage report
 ```
 
+| Variable | Purpose |
+|---|---|
+| `BN_INSTALL_DIR` | The Binary Ninja installation `tests/test_api_conformance.py` compares the API stub with. Without it the usual install directories are tried; the test is skipped when none is found (always on CI). |
+
+The tests generate every heap they use (`tests/synthetic_heap.py` and
+`tests/scene_heaps.py`); `tests/PROVENANCE.md` describes the test data.
+
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Heap Lens bundles no third-party code or data: the tests generate all of
+their data (see `tests/PROVENANCE.md`).
+
+MIT, see [LICENSE](LICENSE).

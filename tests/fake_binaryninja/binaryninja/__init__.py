@@ -138,11 +138,20 @@ _SCOPE_NAMES = {"SettingsDefaultScope", "SettingsUserScope", "SettingsProjectSco
 
 
 class Settings:
-    """Dictionary backed settings that validate registrations roughly like the core schema."""
+    """Dictionary backed settings that validate registrations roughly like the core schema.
+
+    ``values`` is the user scope (where calls without a scope and without a
+    resource write); ``project_values`` and ``resource_values`` (per view)
+    are the project and resource scopes.  A value is read from the view's
+    resource scope, then the project scope, then the user scope, then the
+    default.  Keys of older plugin versions can be saved with :meth:`_save`.
+    """
 
     groups: Dict[str, str] = {}
     schema: Dict[str, Dict[str, Any]] = {}
     values: Dict[str, Any] = {}
+    project_values: Dict[str, Any] = {}
+    resource_values: Dict[int, Dict[str, Any]] = {}
     rejected: List[Tuple[str, str]] = []
 
     def __init__(self, instance_id: str = "default", handle: Any = None) -> None:
@@ -202,47 +211,82 @@ class Settings:
     def contains(self, key: str) -> bool:
         return key in Settings.schema
 
-    def _get(self, key: str) -> Any:
-        if key in Settings.values:
-            return Settings.values[key]
+    @staticmethod
+    def _store(resource: Any, scope: SettingsScope) -> Optional[Dict[str, Any]]:
+        """The dictionary of one scope (``None`` for a scope that needs a resource and has none)."""
+        if scope == SettingsScope.SettingsResourceScope or (scope == SettingsScope.SettingsAutoScope
+                                                            and resource is not None):
+            if resource is None:
+                return None
+            return Settings.resource_values.setdefault(id(resource), {})
+        if scope == SettingsScope.SettingsProjectScope:
+            return Settings.project_values
+        if scope in (SettingsScope.SettingsUserScope, SettingsScope.SettingsAutoScope):
+            return Settings.values
+        return None
+
+    def _get(self, key: str, resource: Any = None) -> Any:
+        stores = [Settings.values]
+        if resource is not None:
+            stores = [Settings.resource_values.get(id(resource), {}), Settings.project_values] + stores
+        for store in stores:
+            if key in store:
+                return store[key]
         return Settings.schema.get(key, {}).get("default")
 
     def get_bool(self, key: str, resource: Any = None) -> bool:
-        return bool(self._get(key) or False)
+        return bool(self._get(key, resource) or False)
 
     def get_integer(self, key: str, resource: Any = None) -> int:
-        return int(self._get(key) or 0)
+        return int(self._get(key, resource) or 0)
 
     def get_string(self, key: str, resource: Any = None) -> str:
-        value = self._get(key)
+        value = self._get(key, resource)
         return "" if value is None else str(value)
 
     def get_json(self, key: str, resource: Any = None) -> str:
-        return json.dumps(self._get(key))
+        return json.dumps(self._get(key, resource))
 
-    def _set(self, key: str, value: Any) -> bool:
-        if key not in Settings.schema:
+    def _set(self, key: str, value: Any, resource: Any = None,
+             scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
+        store = self._store(resource, scope)
+        if key not in Settings.schema or store is None:
             return False
-        Settings.values[key] = value
+        store[key] = value
         return True
 
     def set_bool(self, key: str, value: bool, resource: Any = None,
                  scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, bool(value))
+        return self._set(key, bool(value), resource, scope)
 
     def set_integer(self, key: str, value: int, resource: Any = None,
                     scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, int(value))
+        return self._set(key, int(value), resource, scope)
 
     def set_string(self, key: str, value: str, resource: Any = None,
                    scope: SettingsScope = SettingsScope.SettingsAutoScope) -> bool:
-        return self._set(key, str(value))
+        return self._set(key, str(value), resource, scope)
+
+    def serialize_settings(self, resource: Any = None,
+                           scope: SettingsScope = SettingsScope.SettingsAutoScope) -> str:
+        store = self._store(resource, scope)
+        return json.dumps(store if store is not None else {})
+
+    @classmethod
+    def _save(cls, key: str, value: Any, scope: SettingsScope = SettingsScope.SettingsUserScope,
+              resource: Any = None) -> None:
+        """Test helper: a value saved in a scope under any key (for example one an older version used)."""
+        store = cls._store(resource, scope)
+        assert store is not None, "the resource scope needs a resource"
+        store[key] = value
 
     @classmethod
     def _reset(cls) -> None:
         cls.groups = {}
         cls.schema = {}
         cls.values = {}
+        cls.project_values = {}
+        cls.resource_values = {}
         cls.rejected = []
 
 
@@ -888,6 +932,9 @@ class BinaryView:
 
     def get_type_by_name(self, name: Any) -> Optional[Type]:
         return self._types.get(str(name))
+
+    def undefine_user_type(self, name: Any) -> None:
+        self._types.pop(str(name), None)
 
     def define_user_data_var(self, addr: int, var_type: Any, name: Any = None) -> Optional[DataVariable]:
         if addr in self.data_var_failures:

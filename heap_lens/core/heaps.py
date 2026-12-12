@@ -1,16 +1,18 @@
 """Thread-arena heaps: ``heap_info`` headers and the heaps an arena owns.
 
 A non-main arena gets its memory from ``new_heap()``: mappings of up to
-``HEAP_MAX_SIZE`` bytes aligned to ``HEAP_MAX_SIZE``, each starting with::
+``HEAP_MAX_SIZE`` bytes aligned to ``HEAP_MAX_SIZE``.  Each starts with a
+``heap_info`` header of pointer-sized fields, in the order glibc's public
+``malloc/arena.c`` documents:
 
-    typedef struct _heap_info {
-      mstate ar_ptr;               /* Arena for this heap. */
-      struct _heap_info *prev;     /* Previous heap. */
-      size_t size;                 /* Current size in bytes. */
-      size_t mprotect_size;        /* Size in bytes that has been mprotected. */
-      size_t pagesize;             /* glibc 2.35+: page size used for the arena */
-      char pad[...];               /* aligns the first chunk's user pointer */
-    } heap_info;
+* ``ar_ptr``: the arena (``malloc_state``) the heap belongs to;
+* ``prev``: the ``heap_info`` of the heap the arena used before this one (0 for the first);
+* ``size``: how many bytes of the mapping are in use;
+* ``mprotect_size``: how many bytes have been made readable and writable;
+* ``pagesize`` (glibc 2.35+): the page size the arena was set up with;
+
+followed by padding that aligns the first chunk's user pointer to
+``MALLOC_ALIGNMENT``.
 
 ``heap_for_ptr(p)`` is ``p & ~(HEAP_MAX_SIZE - 1)``.  The arena's first heap
 holds the ``malloc_state`` right after its ``heap_info`` and the first chunk

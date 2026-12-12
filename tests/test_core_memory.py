@@ -111,6 +111,29 @@ def test_memory_merges_adjacent_and_identical_overlaps():
     assert nested.regions == ((0, 6),) and nested.read(0, 6) == b"abcdef"
 
 
+def test_memory_merges_many_overlapping_regions_in_linear_time():
+    """20 000 regions of 1 KiB, each overlapping the one before by a byte: one region, the right bytes.
+
+    An algorithmic bound, not a benchmark: re-joining the merged bytes at every overlap takes minutes.
+    """
+    import time
+
+    count, size = 20_000, 1024
+    stride = size - 1
+    total = stride * count + 1
+    full = (bytes(range(256)) * (total // 256 + 1))[:total]
+    regions = [(index * stride, full[index * stride:index * stride + size]) for index in range(count)]
+    started = time.perf_counter()
+    memory = Memory(regions)
+    assert time.perf_counter() - started < 30
+    assert memory.regions == ((0, total),) and memory.segment_bounds(total // 2) == (0, total)
+    for start in range(0, total, MAX_READ):
+        length = min(MAX_READ, total - start)
+        assert memory.read(start, length) == full[start:start + length]
+    with pytest.raises(ParseError, match="disagree at 0x3"):
+        Memory([(0, b"ab"), (2, b"cd"), (3, b"xe")])  # the clash is in a region that was already extended
+
+
 def test_memory_rejects_conflicting_overlap_and_bad_regions():
     with pytest.raises(ParseError, match="disagree"):
         Memory([(0, b"abcd"), (2, b"xx")])

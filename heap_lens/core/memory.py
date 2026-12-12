@@ -124,28 +124,30 @@ class Memory:
             pending.append((start, blob))
         pending.sort(key=lambda entry: entry[0])
 
-        merged: List[list] = []  # [start, end, [pieces]]
+        # [start, end, data]: data stays the original bytes until the entry is extended, then it
+        # becomes one bytearray that grows in place, so merging is linear in the total size.
+        merged: List[list] = []
         for start, blob in pending:
             end = start + len(blob)
             if merged and start <= merged[-1][1]:
                 entry = merged[-1]
                 overlap = min(entry[1], end) - start
                 if overlap > 0:
-                    current = b"".join(entry[2])
-                    entry[2] = [current]
                     offset = start - entry[0]
-                    if current[offset:offset + overlap] != blob[:overlap]:
+                    if entry[2][offset:offset + overlap] != blob[:overlap]:
                         raise ParseError(f"overlapping regions disagree at {start:#x}")
                 if end > entry[1]:
-                    entry[2].append(blob[overlap:])
+                    if not isinstance(entry[2], bytearray):
+                        entry[2] = bytearray(entry[2])
+                    entry[2] += blob[overlap:]
                     entry[1] = end
             else:
-                merged.append([start, end, [blob]])
+                merged.append([start, end, blob])
 
         self._starts: Tuple[int, ...] = tuple(entry[0] for entry in merged)
         self._ends: Tuple[int, ...] = tuple(entry[1] for entry in merged)
         self._blobs: Tuple[bytes, ...] = tuple(
-            entry[2][0] if len(entry[2]) == 1 else b"".join(entry[2]) for entry in merged
+            bytes(entry[2]) if isinstance(entry[2], bytearray) else entry[2] for entry in merged
         )
 
     @classmethod
@@ -182,6 +184,9 @@ class Memory:
             return None
         return self._starts[index], self._ends[index]
 
+    segment_bounds = region_bounds
+    """The original region that holds ``addr``; for an eager memory, the same as :meth:`region_bounds`."""
+
     def contains(self, addr: object, size: object = 1) -> bool:
         """True when ``size`` bytes starting at ``addr`` lie inside one region."""
         if not _is_int(addr) or not _is_int(size) or addr < 0 or size < 0:  # type: ignore[operator]
@@ -211,10 +216,13 @@ class PagedMemory(Memory):
     than asked leaves the rest of that page unreadable, so one hole never hides
     the memory after it.  At most ``max_bytes`` are fetched in total; the
     lowest address refused because of that budget is :attr:`budget_stop`, and
-    :attr:`short_reads` lists where fetches came back short.
+    :attr:`short_reads` lists where fetches came back short.  Adjacent spans
+    are joined for reading; :meth:`segment_bounds` still knows the spans as
+    they were given.
     """
 
-    __slots__ = ("_spans", "_span_starts", "_fetch", "_page", "_cache", "_budget", "_used", "_stop", "_short")
+    __slots__ = ("_spans", "_span_starts", "_segments", "_segment_starts", "_fetch", "_page", "_cache", "_budget",
+                 "_used", "_stop", "_short")
 
     def __init__(
         self,
@@ -246,6 +254,8 @@ class PagedMemory(Memory):
             if end > start:
                 cleaned.append((start, end))
         cleaned.sort()
+        self._segments: Tuple[Tuple[int, int], ...] = tuple(cleaned)
+        self._segment_starts: Tuple[int, ...] = tuple(start for start, _ in cleaned)
         merged: List[List[int]] = []
         for start, end in cleaned:
             if merged and start <= merged[-1][1]:
@@ -340,6 +350,22 @@ class PagedMemory(Memory):
         if span is None or self._available(addr) == 0:  # type: ignore[arg-type]
             return None
         return span
+
+    def segment_bounds(self, addr: object) -> Optional[Tuple[int, int]]:
+        """``(start, end)`` of the span as given (not joined with adjacent ones) that holds ``addr``.
+
+        Of overlapping spans the last one in address order is returned.
+        ``None`` when no span holds ``addr`` or ``addr`` is not readable.
+        """
+        if not _is_int(addr) or addr < 0:  # type: ignore[operator]
+            return None
+        index = bisect_right(self._segment_starts, addr) - 1  # type: ignore[arg-type]
+        while index >= 0:
+            start, end = self._segments[index]
+            if addr < end:  # type: ignore[operator]
+                return (start, end) if self._available(addr) else None  # type: ignore[arg-type]
+            index -= 1
+        return None
 
     def contains(self, addr: object, size: object = 1) -> bool:
         if not _is_int(addr) or not _is_int(size) or addr < 0 or size < 0:  # type: ignore[operator]

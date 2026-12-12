@@ -62,6 +62,21 @@ def test_paged_memory_spans_share_pages_and_merge():
     assert not memory.contains(0x1000, MAX_READ + 1)
 
 
+def test_paged_memory_keeps_the_spans_it_was_given():
+    """Adjacent spans are joined for reading, but segment_bounds() names the span that holds an address."""
+    blob = b"S" * 0x8000
+    memory = PagedMemory([(0x3000, 0x9000), (0x1000, 0x3000)], _fetcher([(0x1000, blob)], []), page_size=0x1000)
+    assert memory.regions == ((0x1000, 0x9000),) and memory.region_bounds(0x4000) == (0x1000, 0x9000)
+    assert memory.segment_bounds(0x4000) == (0x3000, 0x9000) and memory.segment_bounds(0x2FFF) == (0x1000, 0x3000)
+    assert memory.contains(0x2FF8, 0x10)  # reads still cross the joint
+    nested = PagedMemory([(0x1000, 0x5000), (0x2000, 0x2100)], _fetcher([(0x1000, blob)], []), page_size=0x1000)
+    assert nested.segment_bounds(0x2080) == (0x2000, 0x2100) and nested.segment_bounds(0x3000) == (0x1000, 0x5000)
+    holes = PagedMemory([(0x1000, 0x3000)], _fetcher([(0x1000, b"h" * 0x1000)], []), page_size=0x1000)
+    assert holes.segment_bounds(0x2000) is None  # inside the span, but not readable
+    for addr in (0x9000, 0x500, -1, "x", None):
+        assert memory.segment_bounds(addr) is None
+
+
 def test_paged_memory_argument_validation():
     fetch = _fetcher([], [])
     for kwargs in ({"page_size": 1000}, {"page_size": 8}, {"max_bytes": -1}):

@@ -10,13 +10,15 @@ from heap_lens.core.analysis import (
     SOURCE_VERSION,
     AnalysisOptions,
     analyze_heap,
+    main_heap_start,
 )
-from heap_lens.core.errors import ParseError
-from heap_lens.core.memory import Memory
-from heap_lens.core.params import HeapParams
+from heap_lens.core.arena import NONCONTIGUOUS_BIT, encode_malloc_state, initial_arena
+from heap_lens.core.errors import AnalysisCancelled, ParseError
+from heap_lens.core.memory import ByteReader, Memory, PagedMemory
+from heap_lens.core.params import NBINS, HeapParams
 from heap_lens.core.safe_linking import protect_ptr
 
-from synthetic_heap import HEAP_SIZE, standard_heap
+from synthetic_heap import HEAP_BASE_64, HEAP_SIZE, MAIN_ARENA_64, HeapBuilder, HeapImage, standard_heap
 
 VARIANTS = [
     HeapParams(),
@@ -460,3 +462,170 @@ def test_bytes_input_with_base():
                           options=options_for(scenario.params))
     assert report.walk.status == "end" and report.tcache is not None
     assert [walk.label for walk in report.bins] == ["tcache[0]"]
+
+
+# --- budgets, caps and cancellation on crafted heaps ---------------------------------------------
+
+
+def shared_chain_memory(nodes=3000):
+    """A crafted dump: every fastbin and every regular bin of the arena points into one long chain."""
+    params = HeapParams()
+    image = HeapImage(HEAP_BASE_64, nodes * 0x20)
+    chain = [HEAP_BASE_64 + index * 0x20 for index in range(nodes)]
+    for position, node in enumerate(chain):
+        image.put(node + 8, 0x21)
+        image.put(node + 16, chain[position + 1] if position + 1 < nodes else 0)  # fd (raw links)
+        image.put(node + 24, chain[position - 1] if position else 0)  # bk
+    arena = initial_arena(MAIN_ARENA_64, params.ptrsize, glibc_version=params.glibc_version)
+    for index in range(len(arena.fastbins)):
+        arena = arena.with_fastbin(index, chain[0])
+    for index in range(1, NBINS):
+        arena = arena.with_bin(index, chain[0], chain[-1])
+    return Memory([(HEAP_BASE_64, image.to_bytes()), (arena.addr, encode_malloc_state(arena))]), arena
+
+
+def test_one_free_list_budget_for_all_lists():
+    memory, arena = shared_chain_memory()
+    options = AnalysisOptions(max_chain=1000, safe_linking=False, auto_layout=False)
+    report = analyze_heap(memory, arena_addr=arena.addr, options=options)
+    assert sum(len(walk.entries) for walk in report.bins) <= 1000
+    assert len(report.bins) == 1 and report.bins[0].status == "limit"
+    limits = [issue for issue in report.issues if issue.kind == "chain_limit"]
+    assert limits and all(issue.severity == "warning" for issue in limits)
+    assert any(issue.addr == arena.addr and "were not walked" in issue.detail for issue in limits)
+    skipped = len(arena.fastbins) + (NBINS - 1) - 1  # every list but the one that used the budget up
+    assert any(f"the free-list budget heap_lens.maxChainLength (1000 entries for all lists together) was used up; "
+               f"{skipped} non-empty list(s) were not walked" in note for note in report.notes)
+    assert len(report.issues) < 20
+
+
+def test_issues_of_one_kind_are_capped(monkeypatch):
+    from heap_lens.core import analysis
+
+    monkeypatch.setattr(analysis, "MAX_ISSUES_PER_KIND", 1)
+    memory, arena = shared_chain_memory(200)
+    report = analyze_heap(memory, arena_addr=arena.addr,
+                          options=AnalysisOptions(max_chain=100, safe_linking=False, auto_layout=False))
+    limits = [issue for issue in report.issues if issue.kind == "chain_limit"]
+    assert len(limits) == 1 and limits[0].addr < arena.addr  # the lowest address is kept
+    assert any(note.startswith("1 more chain_limit issue(s) were dropped") for note in report.notes)
+    assert list(report.issues) == sorted(report.issues, key=lambda i: (i.addr, i.kind, i.detail, i.severity))
+
+
+def test_resynchronisation_can_be_cancelled():
+    """A heap of repeated corrupted gaps: the scan for the next valid header polls the progress callback."""
+    image = HeapImage(HEAP_BASE_64, 0x40000)
+    position = HEAP_BASE_64
+    while position + 0x1060 <= image.end:
+        for _ in range(3):  # a run of valid headers the scan can trust
+            image.put(position + 8, 0x21)
+            position += 0x20
+        position += 0x1000  # zeros (size 0): the walk has to resynchronise over them
+    stages = []
+
+    def progress(stage):
+        stages.append(stage)
+        return "resynchronising" not in stage
+
+    with pytest.raises(AnalysisCancelled):
+        analyze_heap(Memory.from_bytes(image.to_bytes(), HEAP_BASE_64), HEAP_BASE_64, progress=progress)
+    assert stages[-1].startswith("walking the chunks: ") and "positions scanned while resynchronising" in stages[-1]
+
+
+def test_tcache_search_stops_after_eight_candidates(monkeypatch):
+    from heap_lens.core import analysis
+
+    params = HeapParams(glibc_version=(2, 43))
+    builder = HeapBuilder(params, HEAP_BASE_64, 0x10000, MAIN_ARENA_64)
+    first = builder.alloc(0x20)
+    tcache = builder.tcache_struct()
+    others = []
+    for _ in range(19):  # tcaches of other threads: every bin empty, every slot free
+        chunk = builder.alloc(params.tcache_chunk_size())
+        for index in range(params.tcache_nbins):
+            builder.heap.put(chunk + 16 + 2 * index, params.tcache_fill_count, 2)
+        others.append(chunk)
+    cached = builder.alloc(0x20)
+    builder.top()
+    builder.link_tcache(0, [cached])
+    reads = []
+    original = analysis.read_tcache
+
+    def counting(*args, **kwargs):
+        reads.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(analysis, "read_tcache", counting)
+    report = analyze_heap(builder.memory(), first, arena_addr=builder.arena.addr, options=options_for(params))
+    assert report.tcache_addr == tcache + 16
+    note = next(note for note in report.notes if "other tcache_perthread_struct candidates" in note)
+    listed = note.split(": ", 1)[1].split(";", 1)[0].split(", ")
+    assert listed == [f"{chunk + 16:#x}" for chunk in others[:7]]
+    assert len(reads) == 8  # the search stopped at the eighth plausible struct
+
+
+def test_layout_group_is_kept_when_the_layout_check_has_no_evidence():
+    """A busy arena decoded as glibc 2.43 whose first chunk has the size of a glibc 2.30-2.41 tcache."""
+    scenario = standard_heap(HeapParams(glibc_version=(2, 43)))
+    arena = scenario.arena
+    for index in range(1, NBINS):  # no empty bin links to itself: the layout check has no evidence
+        arena = arena.with_bin(index, 0, 0)
+    scenario.builder.arena = arena
+    scenario.heap.put(scenario.base + 8, 0x291)
+    report = run(scenario)
+    assert report.layout is not None and report.layout.score < 4
+    assert report.params.glibc_version >= (2, 43)
+    assert any("rules those versions out" in note for note in report.notes)
+    assert not any("arena next ring" in issue.detail for issue in report.issues)
+
+
+def test_main_heap_start_uses_the_segment_that_holds_top():
+    """A [heap] mapped right after the program's data: the fallback starts at the heap's own segment."""
+    params = HeapParams()
+    image = bytearray(0x8000)  # 0x1000-0x9000: .bss up to 0x3000, then the heap
+    top = 0x4000
+    image[top - 0x1000 + 8:top - 0x1000 + 16] = (0x5001).to_bytes(8, "little")  # the top chunk, up to 0x9000
+
+    def fetch(addr, size):
+        return bytes(image[addr - 0x1000:addr - 0x1000 + size])
+
+    memory = PagedMemory([(0x1000, 0x3000), (0x3000, 0x9000)], fetch)
+    arena = replace(initial_arena(MAIN_ARENA_64, 8), flags=NONCONTIGUOUS_BIT, top=top)  # no system_mem method
+    start, how = main_heap_start(ByteReader(memory), params, arena)
+    assert start == params.first_chunk_at(0x3000) and "memory region" in how
+    assert memory.region_bounds(top) == (0x1000, 0x9000)  # the joined span would have started at .bss
+
+
+def _untrusted(scenario, version):
+    return analyze_heap(scenario.memory(), scenario.base, arena_addr=scenario.arena.addr,
+                        options=AnalysisOptions(glibc_version=version))
+
+
+def test_tcache_keys_settle_a_version_that_was_not_given_around_2_29():
+    """glibc 2.26-2.28 and 2.29 share the tcache chunk size; only 2.29+ writes the key field."""
+    keyless = standard_heap(HeapParams(glibc_version=(2, 27)))
+    report = _untrusted(keyless, (2, 35))  # the tcache chunk size alone would give 2.29
+    assert report.params.glibc_version == (2, 28) and report.issues == ()
+    assert report.version_source == "the key field of the tcache entries"
+    assert any("glibc 2.28 is used instead of 2.29" in note for note in report.notes)
+    keyed = standard_heap(HeapParams(glibc_version=(2, 29)))
+    report = _untrusted(keyed, (2, 35))
+    assert report.params.glibc_version == (2, 29) and report.issues == ()
+    report = _untrusted(keyed, (2, 27))  # every entry carries the struct address: 2.29
+    assert report.params.glibc_version == (2, 29) and report.issues == ()
+    assert any("glibc 2.29 is used instead of 2.27" in note for note in report.notes)
+
+
+def test_tcache_keys_never_move_a_given_version_or_a_mixed_one():
+    keyless = standard_heap(HeapParams(glibc_version=(2, 27)))
+    told = analyze_heap(keyless.memory(), keyless.base, arena_addr=keyless.arena.addr,
+                        options=AnalysisOptions(glibc_version=(2, 29), trust_version=True))
+    assert told.params.glibc_version == (2, 29)
+    assert {issue.kind for issue in told.issues} == {"tcache_key_mismatch"}
+    keyed = standard_heap(HeapParams(glibc_version=(2, 29)))
+    keyed.heap.put(keyed["t2"] + 3 * 8, 0)  # one key overwritten: corruption, not another version
+    report = _untrusted(keyed, (2, 35))
+    assert report.params.glibc_version == (2, 29)
+    assert ("tcache_key_mismatch", keyed["t2"]) in {(issue.kind, issue.addr) for issue in report.issues}
+    newer = standard_heap(HeapParams(glibc_version=(2, 31)))  # uint16_t counts: no keyless version shares them
+    assert _untrusted(newer, (2, 35)).params.glibc_version == (2, 35)

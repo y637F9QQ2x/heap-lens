@@ -11,19 +11,22 @@
    ``mp_.sbrk_base`` or from the top chunk;
 4. locates and decodes the tcache (its chunk size also tells the
    ``counts[]`` width and the bin count), decides whether links are
-   safe-linked and walks every non-empty free list;
+   safe-linked and walks the non-empty free lists, all of them within one
+   budget of ``max_chain`` entries;
 5. walks the chunks of each region, resuming after corrupted headers at the
    next chunk it can trust (``corrupted_region``), checks the top chunk the
    way ``sysmalloc`` does and runs :func:`~.checks.check_consistency` plus
    the arena-state checks.
 
 :func:`analyze_arenas` runs it for every arena of the ``main_arena.next``
-ring.  Problems in the snapshot never raise; they end up in
-:attr:`HeapReport.issues`.
+ring, sharing the chunk and free-list budgets among the arenas.  Problems in
+the snapshot never raise; they end up in :attr:`HeapReport.issues` (at most
+:data:`MAX_ISSUES_PER_KIND` of each kind).
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -99,6 +102,7 @@ from .progress import Ticker, as_ticker
 
 __all__ = (
     "ANALYSIS_KINDS",
+    "MAX_ISSUES_PER_KIND",
     "SOURCE_INFERRED",
     "SOURCE_OPTION",
     "SOURCE_VERSION",
@@ -139,6 +143,10 @@ SCAN_LIMIT = 256 * 1024
 """Bytes scanned forward for a trustworthy chunk header after a corrupted one."""
 CHAIN_PROOF = 3
 """Consecutive valid headers that make a scanned position trustworthy."""
+MAX_ISSUES_PER_KIND = 10_000
+"""Issues of one kind a report keeps (the lowest addresses); the notes say how many more were dropped."""
+TCACHE_CANDIDATES = 8
+"""Plausible ``tcache_perthread_struct`` chunks the tcache search collects: the one used and up to 7 others."""
 
 # (nbins, counts width, num_slots semantics, first version, last version)
 _TCACHE_MODELS: Tuple[Tuple[int, int, bool, Tuple[int, int], Tuple[int, int]], ...] = (
@@ -161,7 +169,9 @@ class AnalysisOptions:
     layout check (``auto_layout``) corrects the version either way, because
     a wrong layout makes every later field meaningless.  ``version_source``
     and ``alignment_source`` describe where the values came from, for the
-    report.
+    report.  ``max_chunks`` caps the chunk walk and ``max_chain`` is one
+    budget of free-list entries for all tcache bins, fastbins and bins
+    together; :func:`analyze_arenas` shares both among the arenas.
     """
 
     ptrsize: int = 8
@@ -371,17 +381,19 @@ def _arena_kind(params: HeapParams, arena: Optional[Arena], addr: Optional[int],
 
 
 def _heap_info_version(params: HeapParams, arena_addr: int, heap_max: int,
-                       layout: Optional[LayoutCheck]) -> Tuple[HeapParams, str]:
+                       layout: Optional[LayoutCheck], decoded: bool = False) -> Tuple[HeapParams, str]:
     """Correct the version when the arena does not sit right after a ``heap_info`` of this version.
 
     A thread arena's ``malloc_state`` follows its first heap's ``heap_info``
     directly, and ``heap_info`` grew a ``pagesize`` field in glibc 2.35, so
-    the arena's offset in its heap tells the two layouts apart.
+    the arena's offset in its heap tells the two layouts apart.  ``decoded``
+    says the arena was already decoded with ``params``: the version then
+    stays in that ``malloc_state`` layout group (see :func:`_version_range`).
     """
     offset = arena_addr - heap_for_ptr(arena_addr, heap_max)
     if offset == params.heap_info_size:
         return params, ""
-    lo, hi = _version_range(params, layout)
+    lo, hi = _version_range(params, layout, decoded)
     for candidate_lo, candidate_hi in (((2, 0), (2, 34)), ((2, 35), (2, 999))):
         version = max(candidate_lo, lo, min(candidate_hi, hi, params.glibc_version))
         if not (max(candidate_lo, lo) <= version <= min(candidate_hi, hi)):
@@ -441,9 +453,10 @@ def main_heap_start(reader: ByteReader, params: HeapParams, arena: Arena,
     """Where the main arena's heap starts, and how that was found.
 
     ``mp_.sbrk_base`` when readable; for a contiguous arena, the end of the
-    top chunk minus ``system_mem``; else the start of the memory region that
-    holds the top chunk.  The address returned is the first chunk (aligned
-    like glibc aligns it).
+    top chunk minus ``system_mem``; else the start of the readable segment
+    that holds the top chunk (that segment alone: a ``[heap]`` mapped right
+    after the program's data must not start at ``.bss``).  The address
+    returned is the first chunk (aligned like glibc aligns it).
     """
     p = params.ptrsize
     if mp is not None:
@@ -459,7 +472,7 @@ def main_heap_start(reader: ByteReader, params: HeapParams, arena: Arena,
         if 0 <= base <= top and reader.contains(base, 2 * p):
             return params.first_chunk_at(base), (f"top chunk end {top + top_chunk.size:#x} minus system_mem "
                                                  f"{arena.system_mem:#x}")
-    bounds = reader.memory.region_bounds(top)
+    bounds = reader.memory.segment_bounds(top)
     if bounds is not None:
         return params.first_chunk_at(bounds[0]), f"start of the memory region that holds the top chunk {top:#x}"
     return None  # pragma: no cover - contains(top) implies readable bounds
@@ -468,9 +481,16 @@ def main_heap_start(reader: ByteReader, params: HeapParams, arena: Arena,
 # --- tcache layout --------------------------------------------------------------
 
 
-def _version_range(params: HeapParams, layout: Optional[LayoutCheck]) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-    """Versions compatible with the verified arena layout (all versions without evidence)."""
-    if layout is None or layout.score < 4:
+def _version_range(params: HeapParams, layout: Optional[LayoutCheck],
+                   decoded: bool = False) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Versions compatible with the verified arena layout.
+
+    Without evidence from the layout check every version is allowed, unless
+    the arena was already ``decoded`` with ``params``: then only the versions
+    of that ``malloc_state`` layout group, so that a later correction never
+    moves the version to a layout the arena was not read with.
+    """
+    if (layout is None or layout.score < 4) and not decoded:
         return (2, 0), (2, 999)
     for lo, hi, _ in LAYOUT_GROUPS:
         if lo <= params.glibc_version <= hi:
@@ -479,13 +499,14 @@ def _version_range(params: HeapParams, layout: Optional[LayoutCheck]) -> Tuple[T
 
 
 def _tcache_model(
-    params: HeapParams, opts: AnalysisOptions, size: int, layout: Optional[LayoutCheck],
+    params: HeapParams, opts: AnalysisOptions, size: int, layout: Optional[LayoutCheck], decoded: bool = False,
 ) -> Tuple[Optional[Tuple[int, int, bool]], HeapParams, str]:
     """Pick the tcache layout whose chunk size is ``size``.
 
     Returns ``(model or None, params, note)``: ``model`` is ``(nbins,
     counts width, num_slots)`` when ``size`` is a tcache chunk, ``params``
-    possibly with a corrected glibc version.
+    possibly with a corrected glibc version (``decoded``: see
+    :func:`_version_range`).
     """
     nbins = opts.tcache_bins
     default = (nbins or params.tcache_nbins, params.tcache_counts_size, params.tcache_uses_slots)
@@ -493,7 +514,7 @@ def _tcache_model(
         return default, params, ""
     if nbins is not None:
         return None, params, ""
-    lo_ok, hi_ok = _version_range(params, layout)
+    lo_ok, hi_ok = _version_range(params, layout, decoded)
     for bins, width, slots, lo, hi in _TCACHE_MODELS:
         if size != params.tcache_chunk_size(bins, width):
             continue
@@ -506,7 +527,7 @@ def _tcache_model(
         if opts.trust_version:
             return None, params, (f"the first chunk has size {size:#x}, the size of a tcache_perthread_struct with "
                                   f"{what}, which contradicts the configured glibc "
-                                  f"{format_glibc_version(params.glibc_version)}; check heaplens.glibcVersion")
+                                  f"{format_glibc_version(params.glibc_version)}; check heap_lens.glibcVersion")
         version = max(lo2, min(hi2, params.glibc_version))
         adjusted = params.with_version(version)
         return (bins, width, slots), adjusted, (
@@ -555,13 +576,19 @@ def _trusted_chain(reader: ByteReader, params: HeapParams, addr: int, limit: int
 
 
 def _resume_point(reader: ByteReader, params: HeapParams, bad: int, limit: int, known: Sequence[int],
-                  anchors: Set[int], scan: bool) -> Optional[Tuple[int, str]]:
-    later = [addr for addr in known if bad < addr < limit and reader.contains(addr, 2 * params.ptrsize)]
-    first_known = min(later) if later else None
+                  anchors: Set[int], scan: bool, ticker: Ticker) -> Optional[Tuple[int, str]]:
+    """Where the walk resumes after the corrupted header at ``bad`` (``known`` is sorted)."""
+    index = bisect_right(known, bad)
+    while index < len(known) and known[index] < limit and not reader.contains(known[index], 2 * params.ptrsize):
+        index += 1
+    first_known = known[index] if index < len(known) and known[index] < limit else None
     if scan:
         stop = min(limit, bad + SCAN_LIMIT, first_known if first_known is not None else limit)
         position = params.first_chunk_at(bad + params.malloc_alignment)
+        scanned = 0
         while position < stop:
+            scanned += 1
+            ticker.tick(scanned, "positions scanned while resynchronising")
             if _trusted_chain(reader, params, position, limit, anchors):
                 return position, "found by scanning for a run of valid chunk headers"
             position += params.malloc_alignment
@@ -597,7 +624,8 @@ def _walk_region(
         bad = walk.stop_addr
         if walk.status == WALK_TRUNCATED and bad + 2 * params.ptrsize > limit:
             break  # the region really ends here
-        found = _resume_point(reader, params, bad, limit, known, anchors, scan=walk.status != WALK_TRUNCATED)
+        found = _resume_point(reader, params, bad, limit, known, anchors, scan=walk.status != WALK_TRUNCATED,
+                              ticker=ticker)
         if found is None:
             break
         resume, how = found
@@ -729,6 +757,59 @@ def _arena_state_issues(params: HeapParams, arena: Arena, walks: Sequence[BinWal
     return issues
 
 
+KEYED_TCACHE: Tuple[int, int] = (2, 29)
+"""First glibc version whose ``tcache_put`` stores a key in every entry (2.26-2.28 share its tcache layout)."""
+
+
+def _tcache_keys(reader: ByteReader, params: HeapParams, walks: Sequence[BinWalk]) -> List[Tuple[BinWalk, int, int]]:
+    """``(walk, entry, key)`` for every readable ``tcache_entry.key`` field of the walked tcache bins."""
+    samples: List[Tuple[BinWalk, int, int]] = []
+    for walk in walks:
+        if walk.kind != KIND_TCACHE:
+            continue
+        for entry in walk.entries:
+            key = reader.try_ptr(entry + params.ptrsize)
+            if key is not None:
+                samples.append((walk, entry, key))
+    return samples
+
+
+def _key_version(reader: ByteReader, params: HeapParams, opts: AnalysisOptions, tcache: Optional[TcacheState],
+                 walks: Sequence[BinWalk], layout: Optional[LayoutCheck], decoded: bool) -> Tuple[HeapParams, str]:
+    """Settle a version that was not given on the right side of glibc 2.29 from the tcache entries.
+
+    glibc 2.26-2.28 and 2.29 share the tcache layout (64 bins, ``uint8_t``
+    counts), so the tcache chunk size cannot tell them apart; only 2.29+
+    stores the owning ``tcache_perthread_struct`` in every entry's key field.
+    When the analysis was not told the version and the data allows both, the
+    entries decide: none holding the struct address means 2.28, all of them
+    holding it means 2.29.  A mix is left alone, so that the key check can
+    report it.
+    """
+    if opts.trust_version or tcache is None or tcache.slots or tcache.counts_size != 1:
+        return params, ""
+    if params.tcache_key_kind not in (None, "struct"):
+        return params, ""
+    keys = [key for _, _, key in _tcache_keys(reader, params, walks)]
+    if not keys:
+        return params, ""
+    lo, hi = _version_range(params, layout, decoded)
+    lo, hi = max(lo, (2, 26)), min(hi, KEYED_TCACHE)
+    holding = sum(1 for key in keys if key == tcache.addr)
+    before = (KEYED_TCACHE[0], KEYED_TCACHE[1] - 1)
+    if params.tcache_key_kind == "struct" and holding == 0 and lo <= before <= hi:
+        return params.with_version(before), (
+            f"no tcache entry holds the tcache_perthread_struct address {tcache.addr:#x} in its key field, which "
+            f"glibc 2.29+ stores there; glibc {format_glibc_version(before)} is used instead of "
+            f"{format_glibc_version(params.glibc_version)}")
+    if params.tcache_key_kind is None and holding == len(keys) and lo <= KEYED_TCACHE <= hi:
+        return params.with_version(KEYED_TCACHE), (
+            f"every tcache entry holds the tcache_perthread_struct address {tcache.addr:#x} in its key field, as "
+            f"glibc 2.29+ stores it; glibc {format_glibc_version(KEYED_TCACHE)} is used instead of "
+            f"{format_glibc_version(params.glibc_version)}")
+    return params, ""
+
+
 def _tcache_key_issues(reader: ByteReader, params: HeapParams, tcache: TcacheState,
                        walks: Sequence[BinWalk]) -> Tuple[List[Issue], Optional[int]]:
     """Check ``tcache_entry.key`` (glibc 2.29+), which ``tcache_put`` sets on every free.
@@ -740,15 +821,7 @@ def _tcache_key_issues(reader: ByteReader, params: HeapParams, tcache: TcacheSta
     kind = params.tcache_key_kind
     if kind is None:
         return [], None
-    p = params.ptrsize
-    samples: List[Tuple[BinWalk, int, int]] = []
-    for walk in walks:
-        if walk.kind != KIND_TCACHE:
-            continue
-        for entry in walk.entries:
-            key = reader.try_ptr(entry + p)
-            if key is not None:
-                samples.append((walk, entry, key))
+    samples = _tcache_keys(reader, params, walks)
     if not samples:
         return [], (tcache.addr if kind == "struct" else None)
     if kind == "struct":
@@ -808,7 +881,7 @@ def _memory_notes(memory: object, regions: Sequence[HeapRegion]) -> List[str]:
     notes = []
     if memory.budget_stop is not None:
         notes.append(f"the read budget of {memory.budget:#x} bytes was used up: memory at {memory.budget_stop:#x} "
-                     f"and above was not read (raise heaplens.maxReadBytes)")
+                     f"and above was not read (raise heap_lens.maxReadBytes)")
     holes = memory.short_reads
     if holes:
         shown = ", ".join(f"{addr:#x}" for addr in holes[:8])
@@ -843,37 +916,90 @@ def _linking_mode(reader: ByteReader, params: HeapParams, opts: AnalysisOptions,
     return inferred, SOURCE_INFERRED
 
 
+class _Budget:
+    """Free-list entries one analysis may still walk: ``max_chain`` is shared by all of its lists.
+
+    Each walk may take what is left; a non-empty list met after the budget
+    is used up is not walked and only counted in :attr:`skipped`.  (Without
+    a shared budget a crafted snapshot whose list heads all point into one
+    long chain multiplies the work by the number of lists.)
+    """
+
+    __slots__ = ("total", "left", "skipped")
+
+    def __init__(self, total: int) -> None:
+        self.total = total
+        self.left = total
+        self.skipped = 0
+
+    def take(self, walk: BinWalk) -> BinWalk:
+        self.left -= len(walk.entries)
+        return walk
+
+
 def _tcache_walks(reader: ByteReader, params: HeapParams, tcache: Optional[TcacheState], mode: bool,
-                  opts: AnalysisOptions, ticker: Ticker) -> List[BinWalk]:
+                  ticker: Ticker, budget: _Budget) -> List[BinWalk]:
     walks: List[BinWalk] = []
     if tcache is None:
         return walks
     for index, head in enumerate(tcache.entries):
         expected = tcache.expected_length(index)
-        if head or expected != 0:
-            walks.append(tcache_chain(reader, params, head, index=index, safe_linking=mode,
-                                      max_entries=opts.max_chain, expected_count=expected,
-                                      slot_addr=tcache.slot_addr(index), count_field=tcache.counts[index],
-                                      count_kind=tcache.count_kind, progress=ticker))
+        if not head and expected == 0:
+            continue
+        if head and budget.left <= 0:
+            budget.skipped += 1
+            continue
+        # an empty list (head NULL, count not 0) reads nothing and is still checked against its count
+        walks.append(budget.take(tcache_chain(reader, params, head, index=index, safe_linking=mode,
+                                              max_entries=max(budget.left, 1), expected_count=expected,
+                                              slot_addr=tcache.slot_addr(index), count_field=tcache.counts[index],
+                                              count_kind=tcache.count_kind, progress=ticker)))
     return walks
 
 
 def _arena_walks(reader: ByteReader, params: HeapParams, live: Optional[Arena], mode: bool,
-                 opts: AnalysisOptions, ticker: Ticker) -> List[BinWalk]:
+                 ticker: Ticker, budget: _Budget) -> List[BinWalk]:
     walks: List[BinWalk] = []
     if live is None or live.layout is None:
         return walks
     p = params.ptrsize
     for index, head in enumerate(live.fastbins):
-        if head:
-            walks.append(fastbin_chain(reader, params, head, index=index, safe_linking=mode,
-                                       max_entries=opts.max_chain,
-                                       slot_addr=live.addr + live.layout.fastbins + index * p, progress=ticker))
+        if not head:
+            continue
+        if budget.left <= 0:
+            budget.skipped += 1
+            continue
+        walks.append(budget.take(fastbin_chain(reader, params, head, index=index, safe_linking=mode,
+                                               max_entries=budget.left,
+                                               slot_addr=live.addr + live.layout.fastbins + index * p,
+                                               progress=ticker)))
     for index in range(1, NBINS):
-        if not live.bin_is_empty(index):
-            walks.append(bin_chain(reader, params, live.bin_header(index), index=index,
-                                   max_entries=opts.max_chain, progress=ticker))
+        if live.bin_is_empty(index):
+            continue
+        if budget.left <= 0:
+            budget.skipped += 1
+            continue
+        walks.append(budget.take(bin_chain(reader, params, live.bin_header(index), index=index,
+                                           max_entries=budget.left, progress=ticker)))
     return walks
+
+
+def _cap_issues(issues: Sequence[Issue], notes: List[str]) -> Tuple[Issue, ...]:
+    """At most :data:`MAX_ISSUES_PER_KIND` issues of each kind, in address order; a note per kind cut short."""
+    limit = MAX_ISSUES_PER_KIND
+    seen: Dict[str, int] = {}
+    kept: List[Issue] = []
+    for issue in issues:
+        count = seen.get(issue.kind, 0)
+        seen[issue.kind] = count + 1
+        if count < limit:
+            kept.append(issue)
+    for kind in sorted(seen):
+        dropped = seen[kind] - limit
+        if dropped > 0:
+            notes.append(f"{dropped} more {kind} issue(s) were dropped: a report keeps at most {limit} issues of "
+                         f"one kind (the lowest addresses)")
+    return tuple(kept)
 
 
 def _tcache_plausible(reader: ByteReader, params: HeapParams, state: TcacheState,
@@ -897,20 +1023,24 @@ def _tcache_plausible(reader: ByteReader, params: HeapParams, state: TcacheState
 
 
 def _search_tcache(reader: ByteReader, params: HeapParams, walk: HeapWalk, model: Tuple[int, int, bool],
-                   tcache_count: int, notes: List[str]) -> Optional[TcacheState]:
+                   tcache_count: int, notes: List[str], ticker: Ticker) -> Optional[TcacheState]:
     """Find the ``tcache_perthread_struct`` among the walked chunks.
 
     glibc 2.43+ allocates it at the first ``free()`` (or the first small-bin
     request), so it need not be the heap's first chunk; threads that share an
     arena also keep their tcaches in it.  The first plausible chunk of the
-    struct's size is used; other candidates are listed in the notes.
+    struct's size is used; other candidates are listed in the notes.  The
+    search stops after :data:`TCACHE_CANDIDATES` plausible ones.
     """
     nbins, width, slots = model
     size = params.tcache_chunk_size(nbins, width)
     found: List[TcacheState] = []
+    checked = 0
     for chunk in walk.chunks:
         if chunk.size != size or chunk.is_mmapped:
             continue
+        checked += 1
+        ticker.tick(checked, "chunks checked for a tcache_perthread_struct")
         try:
             state = read_tcache(reader, params, chunk.mem, nbins=nbins, counts_size=width, slots=slots,
                                 tcache_count=tcache_count)
@@ -922,6 +1052,8 @@ def _search_tcache(reader: ByteReader, params: HeapParams, walk: HeapWalk, model
                 state = replace(state, tcache_count=inferred)
         if _tcache_plausible(reader, params, state, walk.segments):
             found.append(state)
+            if len(found) == TCACHE_CANDIDATES:
+                break
     if not found:
         return None
     first = found[0]
@@ -929,7 +1061,7 @@ def _search_tcache(reader: ByteReader, params: HeapParams, walk: HeapWalk, model
                  f"{first.addr - 2 * params.ptrsize:#x} holds one (it is not the heap's first chunk; glibc 2.43+ "
                  f"allocates it at the first free())")
     if len(found) > 1:
-        others = ", ".join(f"{state.addr:#x}" for state in found[1:8])
+        others = ", ".join(f"{state.addr:#x}" for state in found[1:TCACHE_CANDIDATES])
         notes.append(f"other tcache_perthread_struct candidates (tcaches of other threads?): {others}; inspect them "
                      f"with 'Inspect tcache_perthread_struct Here'")
     return first
@@ -1026,7 +1158,7 @@ def analyze_heap(
         notes.append(f"the arena at {arena.addr:#x} is not initialised yet (no allocation has happened)")
     kind = _arena_kind(params, arena, chosen, main_arena, heap_max)
     if kind == ARENA_THREAD and chosen is not None:
-        params, note = _heap_info_version(params, chosen, heap_max, layout)
+        params, note = _heap_info_version(params, chosen, heap_max, layout, decoded=arena is not None)
         if note:
             notes.append(note)
             version_source = "the position of the arena after its heap_info"
@@ -1094,7 +1226,7 @@ def analyze_heap(
     elif tcache_addr is None and regions and reader.contains(regions[0].start, 2 * p):
         probe = read_chunk(reader, regions[0].start)
     if probe is not None:
-        tcache_model, adjusted, note = _tcache_model(params, opts, probe.size, layout)
+        tcache_model, adjusted, note = _tcache_model(params, opts, probe.size, layout, decoded=arena is not None)
         if note:
             notes.append(note)
         if adjusted != params:
@@ -1141,11 +1273,12 @@ def analyze_heap(
         if tcache is not None and tcache.slots and opts.tcache_count is None and mp is None:
             tcache, tcache_count, count_source = _settle_tcache_count(tcache, tcache_count, count_source, notes)
 
-    # 5. safe-linking and free lists
+    # 5. safe-linking and free lists: one entry budget for every list
     mode, source = _linking_mode(reader, params, opts, tcache, live)
     ticker.report("walking the free lists")
-    walks = _tcache_walks(reader, params, tcache, mode, opts, ticker) + _arena_walks(reader, params, live, mode,
-                                                                                      opts, ticker)
+    budget = _Budget(opts.max_chain)
+    walks = _tcache_walks(reader, params, tcache, mode, ticker, budget)
+    walks += _arena_walks(reader, params, live, mode, ticker, budget)
 
     # 6. heap walks
     ticker.report("walking the chunks")
@@ -1174,21 +1307,45 @@ def analyze_heap(
         issues.extend(top_issues)
         notes.extend(top_notes)
     if tcache is None and tcache_addr is None and walk is not None and params.has_tcache:
-        found_tcache = _search_tcache(reader, params, walk, model, tcache_count, notes)
+        found_tcache = _search_tcache(reader, params, walk, model, tcache_count, notes, ticker)
         if found_tcache is not None:
             tcache, tcache_addr = found_tcache, found_tcache.addr
             if tcache.slots and opts.tcache_count is None and mp is None:
                 tcache, tcache_count, count_source = _settle_tcache_count(tcache, tcache_count, count_source, notes)
+            arena_lists = [walk_ for walk_ in walks if walk_.kind != KIND_TCACHE]
+            rewalk = False
             if source == SOURCE_VERSION:
                 new_mode, new_source = _linking_mode(reader, params, opts, tcache, live)
-                if new_mode != mode:
-                    walks = _arena_walks(reader, params, live, new_mode, opts, ticker)
+                rewalk = new_mode != mode
                 mode, source = new_mode, new_source
-            walks = _tcache_walks(reader, params, tcache, mode, opts, ticker) + [
-                walk_ for walk_ in walks if walk_.kind != KIND_TCACHE]
+            # The tcache lists come first, from a fresh budget.  The arena lists walked before
+            # are kept only when they fit in what is left and none was cut short or skipped,
+            # so that the result is the same as walking them again.
+            fresh = _Budget(opts.max_chain)
+            tcache_lists = _tcache_walks(reader, params, tcache, mode, ticker, fresh)
+            kept = sum(len(walk_.entries) for walk_ in arena_lists)
+            if rewalk or budget.left <= 0 or kept >= fresh.left:
+                arena_lists = _arena_walks(reader, params, live, mode, ticker, fresh)
+            else:
+                fresh.left -= kept
+            walks = tcache_lists + arena_lists
+            budget = fresh
+    if budget.skipped:
+        notes.append(f"the free-list budget heap_lens.maxChainLength ({budget.total} entries for all lists "
+                     f"together) was used up; {budget.skipped} non-empty list(s) were not walked")
+        owner = tcache.addr if tcache is not None else (live.addr if live is not None else 0)
+        issues.append(Issue("chain_limit", owner,
+                            f"the free lists hold more than {budget.total} entries (heap_lens.maxChainLength, for all "
+                            f"lists together); {budget.skipped} non-empty list(s) were not walked: their entries are "
+                            f"not checked, and the chunks only they hold show as in use or as free in no walked bin",
+                            SEVERITY_WARNING))
 
     # 7. consistency
     ticker.report("checking consistency")
+    params, key_note = _key_version(reader, params, opts, tcache, walks, layout, decoded=arena is not None)
+    if key_note:
+        notes.append(key_note)
+        version_source = "the key field of the tcache entries"
     chunks = walk.chunks if walk is not None else ()
     top: Optional[int] = top_addr
     if top is None and walk is not None and walk.status == WALK_END and chunks:
@@ -1197,7 +1354,7 @@ def analyze_heap(
                      f"is treated as the top chunk")
     posts = fenceposts(chunks, params) | (walk.fenceposts if walk is not None else frozenset())
     issues.extend(check_consistency(
-        chunks, walks, params=params, top=top, complete=live is not None,
+        chunks, walks, params=params, top=top, complete=live is not None and not budget.skipped,
         arena_kind=kind if live is not None else None,
         system_mem=live.system_mem if live is not None and live.system_mem else None,
         fencepost_addrs=posts, tcache_count=tcache_count if tcache is not None else None,
@@ -1219,6 +1376,7 @@ def analyze_heap(
     members = _membership(walks)
     fast_limit = params.default_max_fast if chosen is None and params.has_fastbins else 0
     states = _chunk_states(chunks, members, top, tcache.addr if tcache is not None else None, posts, fast_limit)
+    kept_issues = _cap_issues(sort_issues(issues), notes)
     return HeapReport(
         params=params,
         options=opts,
@@ -1231,7 +1389,7 @@ def analyze_heap(
         bins=tuple(walks),
         safe_linking=mode,
         safe_linking_source=source,
-        issues=tuple(sort_issues(issues)),
+        issues=kept_issues,
         notes=tuple(notes),
         chunk_states=states,
         arena_kind=kind,
@@ -1260,7 +1418,14 @@ def analyze_arenas(
     max_arenas: int = 256,
     progress: object = None,
 ) -> ArenaSet:
-    """Analyse every arena of the ``main_arena.next`` ring, each with its heap(s)."""
+    """Analyse every arena of the ``main_arena.next`` ring, each with its heap(s).
+
+    ``max_chunks`` and ``max_chain`` of the options are budgets for the whole
+    ring: each arena gets what the arenas before it left.  When either is
+    used up, the remaining arenas are not analysed and the last report says
+    so (arenas whose ``top`` points into the same heap would otherwise walk
+    it again and again).
+    """
     opts = AnalysisOptions() if options is None else options
     if not isinstance(opts, AnalysisOptions):
         raise ParseError(f"options must be AnalysisOptions, not {type(opts).__name__}")
@@ -1280,12 +1445,22 @@ def analyze_arenas(
     ring, status, detail = arena_ring(reader, params, main_arena, max_arenas=max_arenas)
     if not ring:
         ring = (main_arena,)
-    reports = []
+    reports: List[HeapReport] = []
+    chunks_left, entries_left = opts.max_chunks, opts.max_chain
     for position, addr in enumerate(ring):
+        if reports and (chunks_left <= 0 or entries_left <= 0):
+            note = (f"the chunk/free-list budget (heap_lens.maxChunks / heap_lens.maxChainLength, shared by all "
+                    f"arenas) was used up after arena {position} of {len(ring)}; the remaining arenas were not "
+                    f"analysed")
+            reports[-1] = replace(reports[-1], notes=tuple(reports[-1].notes) + (note,))
+            break
         ticker.report(f"arena {position + 1} of {len(ring)} at {addr:#x}")
-        report = analyze_heap(memory, arena_addr=addr, options=opts, main_arena=main_arena,
-                              mp_addr=mp_addr if addr == main_arena else None,
+        report = analyze_heap(memory, arena_addr=addr, options=replace(opts, max_chunks=chunks_left,
+                                                                        max_chain=entries_left),
+                              main_arena=main_arena, mp_addr=mp_addr if addr == main_arena else None,
                               global_max_fast_addr=global_max_fast_addr, discover=True, progress=ticker)
+        chunks_left -= len(report.chunks)
+        entries_left -= sum(len(walk.entries) for walk in report.bins)
         source = "main_arena" if addr == main_arena else f"main_arena.next ring, arena {position + 1}"
         reports.append(replace(report, arena_source=source))
     return ArenaSet(main_arena=main_arena, ring=ring, ring_status=status, ring_detail=detail,

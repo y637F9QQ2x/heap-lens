@@ -114,6 +114,26 @@ def test_unknown_sizes_skip_the_skip_list_check():
     assert _nextsize_check(reader, "largebin[64]", [], [], [], 10) == ((), ())
 
 
+def test_skip_list_check_is_not_quadratic():
+    """Every chunk its own size group (alternating sizes): the check stays linear in the bin length.
+
+    An algorithmic bound, not a benchmark: a linear search per leader takes minutes here.
+    """
+    import time
+
+    from heap_lens.core.bins import _nextsize_check
+
+    count = 200_000
+    entries = [0x10000000 + index * 0x20 for index in range(count)]
+    sizes = [0x400 if index % 2 == 0 else 0x410 for index in range(count)]
+    links = [(entries[(index + 1) % count], entries[(index - 1) % count]) for index in range(count)]
+    reader = ByteReader(Memory.from_bytes(bytes(16), 0x1000))  # the links are right, so nothing is read
+    started = time.perf_counter()
+    ring, errors = _nextsize_check(reader, "largebin[64]", entries, sizes, links, 5_000_000)
+    assert time.perf_counter() - started < 30
+    assert errors == () and ring == (entries[0],)
+
+
 # --- glibc 2.42+ tcache ----------------------------------------------------------------
 
 

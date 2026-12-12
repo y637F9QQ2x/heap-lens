@@ -20,7 +20,13 @@ FORBIDDEN_MODULES = {
     "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio", "threading",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork"}
+FORBIDDEN_OS_CALLS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink"}
+FORBIDDEN_OS_PREFIXES = ("spawn", "exec")
+
+
+def _forbidden_os_name(name):
+    """``os`` functions plugin code must not use: process control and file removal."""
+    return name in FORBIDDEN_OS_CALLS or name.startswith(FORBIDDEN_OS_PREFIXES)
 
 
 def _python_files(base):
@@ -62,6 +68,10 @@ def test_layout():
         assert os.path.isfile(os.path.join(CORE, f"{module}.py")), module
     for module in SPEC_MODULES + ("memory", "params", "analysis", "report", "fuzz"):
         assert os.path.isfile(os.path.join(ROOT, "tests", f"test_core_{module}.py")), module
+    core_modules = sorted(os.path.splitext(os.path.basename(path))[0] for path in CORE_FILES)
+    for module in core_modules:  # every core module has its own test module
+        if module != "__init__":
+            assert os.path.isfile(os.path.join(ROOT, "tests", f"test_core_{module}.py")), module
 
 
 def test_entry_point_contract():
@@ -114,14 +124,25 @@ def test_no_dynamic_code_execution_network_or_processes(path):
         if not level:
             assert module.split(".")[0] not in FORBIDDEN_MODULES, (path, module)
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module == "os":
+            for alias in node.names:  # "from os import system" would dodge the attribute check below
+                assert not _forbidden_os_name(alias.name), (path, node.lineno, alias.name)
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in FORBIDDEN_CALLS, (path, node.lineno)
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 if node.func.value.id == "os":
-                    assert node.func.attr not in FORBIDDEN_OS_CALLS, (path, node.lineno)
+                    assert not _forbidden_os_name(node.func.attr), (path, node.lineno)
                 if node.func.value.id == "importlib":
                     assert node.func.attr != "import_module", (path, node.lineno)
+
+
+def test_forbidden_os_names():
+    for name in ("system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "spawnl", "spawnvpe",
+                 "execv", "execlpe"):
+        assert _forbidden_os_name(name), name
+    for name in ("path", "fspath", "getcwd", "environ"):
+        assert not _forbidden_os_name(name), name
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=os.path.basename)
@@ -221,3 +242,28 @@ def test_readme_documents_every_command_and_setting():
         assert f"`{key}`" in readme, key
     for kind in CHECK_KINDS + ANALYSIS_KINDS:
         assert f"`{kind}`" in readme, kind
+
+
+def _readme():
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def test_readme_credits_prior_art():
+    readme = _readme()
+    assert "## Prior art" in readme
+    for name in ("pwndbg", "GEF", "No code from these projects is used", "not affiliated with or endorsed by"):
+        assert name in readme, name
+    assert readme.index("## Prior art") < readme.index("## License")
+    section = readme[readme.index("## Prior art"):readme.index("\n## ", readme.index("## Prior art") + 1)]
+    section = " ".join(section.split())  # the text is wrapped: compare words, not lines
+    for credit in ("MIT License", "The GNU C Library", "LGPL-2.1-or-later", "follows the public glibc"):
+        assert credit in section, credit
+    words = set(section.lower().replace(",", " ").replace(".", " ").replace(";", " ").split())
+    assert not words & {"first", "only", "best", "better", "faster", "superior"}, words
+
+
+def test_readme_has_installation_and_development_sections():
+    readme = _readme()
+    assert "## Installation" in readme and "Plugins > Manage Extensions" in readme
+    assert "## Development" in readme and "BN_INSTALL_DIR" in readme

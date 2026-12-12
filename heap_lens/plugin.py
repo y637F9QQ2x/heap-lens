@@ -13,7 +13,7 @@ from .core.analysis import ArenaSet, HeapReport
 from .core.errors import AnalysisCancelled, ParseError
 from .core.report import format_arena_set, format_chunk_view, format_report, format_stored_report, summary_line
 
-__all__ = ["COMMANDS", "SETTINGS", "TITLE", "HeapTask", "register"]
+__all__ = ["COMMANDS", "SETTINGS", "TITLE", "HeapTask", "migrate_legacy_settings", "register"]
 
 TITLE = "Heap Lens"
 _REGISTERED = False
@@ -22,9 +22,24 @@ _LAST: Dict[Any, Any] = {}
 _LAST_WIDE: Dict[Any, Any] = {}
 """The last result of each view that walked a heap, kept when a later inspection walked none."""
 _LAST_LIMIT = 8
+_RUNNING: Dict[Any, Any] = {}
+"""The analysis task of each view while it runs: one view runs one analysis at a time."""
+
+
+def _setting(name: str, properties: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """``(key, properties)`` of one setting in the ``heap_lens`` group.
+
+    Release 1.0.0 registered the same settings in the group ``heaplens``.
+    ``aliases`` (Binary Ninja's property for deprecated keys) names that old
+    key, and :func:`migrate_legacy_settings` and :func:`_prepare` copy values
+    saved under it, so an upgrade loses no setting.
+    """
+    key = f"{bn_adapter.SETTINGS_GROUP}.{name}"
+    return key, dict(properties, aliases=[bn_adapter.legacy_key(key)])
+
 
 SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
-    ("heaplens.glibcVersion", {
+    _setting("glibcVersion", {
         "title": "glibc version",
         "type": "string",
         "default": "auto",
@@ -35,7 +50,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
                        "tcache layouts and the safe-linking default. It describes one target, so set it for "
                        "this view (resource scope) rather than for every view.",
     }),
-    ("heaplens.safeLinking", {
+    _setting("safeLinking", {
         "title": "Safe-linking",
         "type": "string",
         "default": "auto",
@@ -47,7 +62,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         ],
         "description": "How tcache and fastbin links are decoded.",
     }),
-    ("heaplens.mallocAlignment", {
+    _setting("mallocAlignment", {
         "title": "MALLOC_ALIGNMENT",
         "type": "number",
         "default": 0,
@@ -57,7 +72,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
                        "x86 and 32-bit PowerPC with glibc 2.26 or newer and on RV32, otherwise twice the pointer "
                        "size. A wrong value is also corrected by the malloc_state layout check.",
     }),
-    ("heaplens.arenaAddress", {
+    _setting("arenaAddress", {
         "title": "Arena address",
         "type": "string",
         "default": "",
@@ -65,7 +80,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Address of the malloc_state to use (hex or decimal) for this view. Empty: use the "
                        "main_arena symbol, the heap_info of a thread heap, or ask.",
     }),
-    ("heaplens.mpAddress", {
+    _setting("mpAddress", {
         "title": "mp_ address",
         "type": "string",
         "default": "",
@@ -73,7 +88,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Address of mp_ (struct malloc_par) for this view. Empty: use the mp_ symbol when the view "
                        "has one. It gives the main heap start (sbrk_base) and tcache_count.",
     }),
-    ("heaplens.pageSize", {
+    _setting("pageSize", {
         "title": "Page size",
         "type": "number",
         "default": 4096,
@@ -82,7 +97,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Page size of the target (a power of two; 16384 or 65536 on some aarch64 and ppc64 "
                        "kernels). The top chunk must end on a page boundary.",
     }),
-    ("heaplens.heapMaxSize", {
+    _setting("heapMaxSize", {
         "title": "HEAP_MAX_SIZE",
         "type": "number",
         "default": 0,
@@ -91,7 +106,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Size and alignment of thread-arena heaps. 0 selects glibc's default: 64 MiB on 64-bit, "
                        "1 MiB on 32-bit targets.",
     }),
-    ("heaplens.tcacheBins", {
+    _setting("tcacheBins", {
         "title": "tcache bins",
         "type": "number",
         "default": 0,
@@ -100,7 +115,7 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Number of bins in tcache_perthread_struct for patched builds. 0 selects glibc's value: "
                        "64 before 2.42, 76 since.",
     }),
-    ("heaplens.tcacheCount", {
+    _setting("tcacheCount", {
         "title": "tcache count",
         "type": "number",
         "default": 0,
@@ -109,14 +124,14 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Most entries one tcache bin holds (the glibc.malloc.tcache_count tunable). 0: read "
                        "mp_.tcache_count, else glibc's default (7, or 16 from 2.43).",
     }),
-    ("heaplens.annotate", {
+    _setting("annotate", {
         "title": "Annotate chunks",
         "type": "boolean",
         "default": True,
         "description": "Add comments (marked [heap-lens]) at chunk headers and at addresses with issues. With the "
                        "defaults every walked chunk header gets one, up to the Maximum comments limit.",
     }),
-    ("heaplens.maxComments", {
+    _setting("maxComments", {
         "title": "Maximum comments",
         "type": "number",
         "default": 10000,
@@ -125,38 +140,41 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
         "description": "Upper bound on the number of addresses annotated per analysis: addresses with issues "
                        "first, then chunk headers in address order.",
     }),
-    ("heaplens.tagIssues", {
+    _setting("tagIssues", {
         "title": "Tag issues",
         "type": "boolean",
         "default": True,
-        "description": "Add a 'Heap Lens issue' data tag at every address with an issue, so the Tags sidebar "
-                       "lists them.",
+        "description": "Add a 'Heap Lens issue' data tag at every annotated address with an issue (within Maximum "
+                       "comments), so the Tags sidebar lists them.",
     }),
-    ("heaplens.applyTypes", {
+    _setting("applyTypes", {
         "title": "Apply structure types",
         "type": "boolean",
         "default": False,
         "description": "Define malloc_state, tcache_perthread_struct, heap_info, malloc_par and malloc_chunk "
                        "for the detected glibc layout and apply them at the analysed arena, tcache, heap_info "
-                       "headers and mp_. Types the view already has under these names are reused.",
+                       "headers and mp_. Types the view already has under these names are reused; the types Heap "
+                       "Lens defined itself are redefined when the layout changes and removed by Clear Annotations.",
     }),
-    ("heaplens.maxChunks", {
+    _setting("maxChunks", {
         "title": "Maximum chunks",
         "type": "number",
         "default": 100000,
         "minValue": 1,
         "maxValue": 5000000,
-        "description": "Stop walking the heap after this many chunks.",
+        "description": "Stop walking the heap after this many chunks. Analyze All Arenas shares this limit among "
+                       "all arenas.",
     }),
-    ("heaplens.maxChainLength", {
+    _setting("maxChainLength", {
         "title": "Maximum free-list length",
         "type": "number",
         "default": 100000,
         "minValue": 1,
         "maxValue": 5000000,
-        "description": "Stop walking a single free list after this many entries.",
+        "description": "Stop walking the free lists after this many entries in total (all tcache bins, fastbins "
+                       "and bins of one arena together). Analyze All Arenas shares this limit among all arenas.",
     }),
-    ("heaplens.maxReadBytes", {
+    _setting("maxReadBytes", {
         "title": "Maximum bytes read",
         "type": "number",
         "default": bn_adapter.DEFAULT_MAX_READ,
@@ -168,11 +186,35 @@ SETTINGS: List[Tuple[str, Dict[str, Any]]] = [
 ]
 
 
+def migrate_legacy_settings(settings: Any = None) -> List[str]:
+    """Copy user-scope values saved under the ``heaplens.*`` keys of release 1.0.0 to the current keys.
+
+    A key that already has a user value keeps it, so running this again
+    changes nothing; the old entries are left in place.  Returns the keys
+    written.
+    """
+    return bn_adapter.migrate_settings(SETTINGS, "SettingsUserScope", settings=settings)
+
+
 def _register_settings() -> None:
     settings = binaryninja.Settings()
-    settings.register_group("heaplens", TITLE)
+    settings.register_group(bn_adapter.SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
         settings.register_setting(key, json.dumps(properties))
+    migrate_legacy_settings(settings)
+
+
+def _prepare(bv: Any) -> None:
+    """Carry over what release 1.0.0 saved for this view: its per-view settings and its stored metadata.
+
+    Runs at the start of every command, before any setting is read; each
+    view is looked at once per session, and a failure only logs.
+    """
+    try:
+        bn_adapter.migrate_view_settings(bv, SETTINGS)
+        bn_adapter.migrate_view_state(bv)
+    except Exception as exc:  # carrying old values over must never stop a command
+        binaryninja.log_warn(f"{TITLE}: could not carry over the settings or metadata of an older version: {exc!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -208,8 +250,11 @@ def _message(text: str, *, error: bool = False, title: str = TITLE) -> None:
 
 
 def _view_key(bv: Any) -> Any:
+    """Identifies one view: the views of one file (Raw, ELF, ...) share the session but not the key."""
     session = getattr(getattr(bv, "file", None), "session_id", None)
-    return session if isinstance(session, int) else id(bv)
+    if isinstance(session, int):
+        return session, str(getattr(bv, "view_type", "") or "")
+    return id(bv)
 
 
 def _bounded_put(store: Dict[Any, Any], key: Any, value: Any) -> None:
@@ -271,6 +316,7 @@ class HeapTask(binaryninja.BackgroundTaskThread):
     ) -> None:
         super().__init__(f"{TITLE}: {title}...", True)
         self.bv = bv
+        self.key = _view_key(bv)
         self.title = title
         self.heap_start = heap_start
         self.arena_addr = arena_addr
@@ -333,7 +379,7 @@ class HeapTask(binaryninja.BackgroundTaskThread):
                 notes += self._locate_arena(options)
             if notes:
                 options = _with_notes(options, notes)
-            max_bytes = bn_adapter.setting("heaplens.maxReadBytes", "int", bn_adapter.DEFAULT_MAX_READ, bv)
+            max_bytes = bn_adapter.setting("heap_lens.maxReadBytes", "int", bn_adapter.DEFAULT_MAX_READ, bv)
             result = self._analyze(options, max_bytes)
             if self.cancelled:
                 raise AnalysisCancelled("cancelled after the analysis")
@@ -344,12 +390,12 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             self.progress = f"{TITLE}: saving results..."
             bn_adapter.store_report(bv, result)
             _remember(bv, result)
-            if bn_adapter.setting("heaplens.annotate", "bool", True, bv):
-                limit = bn_adapter.setting("heaplens.maxComments", "int", 10_000, bv)
-                tags = bn_adapter.setting("heaplens.tagIssues", "bool", True, bv)
+            if bn_adapter.setting("heap_lens.annotate", "bool", True, bv):
+                limit = bn_adapter.setting("heap_lens.maxComments", "int", 10_000, bv)
+                tags = bn_adapter.setting("heap_lens.tagIssues", "bool", True, bv)
                 self.annotated = bn_adapter.annotate(bv, result, max_comments=limit, tags=tags,
                                                      keep_previous=partial).annotated
-            if bn_adapter.setting("heaplens.applyTypes", "bool", False, bv):
+            if bn_adapter.setting("heap_lens.applyTypes", "bool", False, bv):
                 bn_adapter.apply_types(bv, result)
             markdown, plain, summary = _render(result)
             bn_adapter.show_report(bv, f"{TITLE}: {self.title}", markdown, plain)
@@ -366,7 +412,83 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             self.error = f"unexpected error: {exc!r}"
             _message(f"{self.title}: unexpected error: {exc!r}", error=True)
         finally:
+            if _RUNNING.get(self.key) is self:
+                _RUNNING.pop(self.key, None)
             self.finish()
+
+
+BUSY = "Heap Lens is already analysing this view; wait for it to finish or cancel it."
+
+
+def _start(bv: Any, task: HeapTask) -> Optional[HeapTask]:
+    """Start ``task`` unless an analysis of the same view is still running (then say so and return ``None``).
+
+    The check runs on the main thread, where the commands run, and dictionary
+    operations are atomic, so no lock is needed.
+    """
+    key = _view_key(bv)
+    running = _RUNNING.get(key)
+    if running is not None and not getattr(running, "finished", True):
+        _message(BUSY)
+        return None
+    _RUNNING[key] = task
+    try:
+        task.start()
+    except BaseException:
+        if _RUNNING.get(key) is task:
+            _RUNNING.pop(key, None)
+        raise
+    return task
+
+
+class _CommandTask(binaryninja.BackgroundTaskThread):
+    """Runs the work of one command off the UI thread (Show Chunk, Show Last Report, Export, Clear Annotations).
+
+    ``work(task)`` returns the command's result, kept in :attr:`result`; it
+    calls :meth:`check_cancel` between its phases.  A failure is logged and
+    shown with :func:`_message` (which moves the message box to the main
+    thread) and its text is kept in :attr:`error`.
+    """
+
+    def __init__(self, title: str, work: Callable[["_CommandTask"], Any]) -> None:
+        super().__init__(f"{TITLE}: {title}...", True)
+        self.title = title
+        self._work = work
+        self.result: Any = None
+        self.error: Optional[str] = None
+        self.was_cancelled = False
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def check_cancel(self, stage: str) -> None:
+        """Show ``stage`` as the progress; raises :class:`AnalysisCancelled` when Cancel was pressed."""
+        self.progress = f"{TITLE}: {self.title}: {stage}..."
+        if self.cancelled:
+            raise AnalysisCancelled(f"cancelled during: {stage}")
+
+    def run(self) -> None:
+        try:
+            self.result = self._work(self)
+        except AnalysisCancelled:
+            self.was_cancelled = True
+            self.result = None
+            self.progress = f"{TITLE}: cancelled"
+            binaryninja.log_warn(f"{TITLE}: {self.title}: cancelled")
+        except ParseError as exc:
+            self.error = str(exc)
+            _message(f"{self.title}: {exc}", error=True)
+        except Exception as exc:  # keep the worker from dying silently on unexpected API failures
+            self.error = f"unexpected error: {exc!r}"
+            _message(f"{self.title}: unexpected error: {exc!r}", error=True)
+        finally:
+            self.finish()
+
+
+def _run_command(title: str, work: Callable[[_CommandTask], Any]) -> _CommandTask:
+    task = _CommandTask(title, work)
+    task.start()
+    return task
 
 
 KEPT_NOTE = ("this inspection walked no heap, so the stored report, comments and issue tags of the earlier "
@@ -427,86 +549,89 @@ MAIN_PROMPT = ("main_arena was not found in this view. Enter the address of main
                "from the heap's top chunk")
 
 
-def analyze_heap_command(bv: Any, addr: int) -> HeapTask:
+def analyze_heap_command(bv: Any, addr: int) -> Optional[HeapTask]:
     """Analyse the heap whose first chunk (or thread-heap heap_info) is at ``addr``.
 
     Only the cheap lookups (the setting and the symbol) run here; looking for
     the arena from the top chunk, which walks the heap and searches the view,
     runs in the background task.
     """
+    _prepare(bv)
     arena = bn_adapter.arena_setting(bv)
     main = bn_adapter.find_main_arena(bv)
-    task = HeapTask(bv, f"heap at {addr:#x}", heap_start=addr, arena_addr=arena, main_arena=main,
-                    find_arena=arena is None and main is None)
-    task.start()
-    return task
+    return _start(bv, HeapTask(bv, f"heap at {addr:#x}", heap_start=addr, arena_addr=arena, main_arena=main,
+                               find_arena=arena is None and main is None))
 
 
 def _main_arena(bv: Any) -> Optional[int]:
     found = bn_adapter.resolve_arena_address(bv, prompt=True, prompt_text=MAIN_PROMPT)
     if found is None:
         _message("No main_arena: the view has no main_arena symbol and none was entered. Set "
-                 "heaplens.arenaAddress for this view, or select the heap start and run 'Analyze Heap Starting "
+                 "heap_lens.arenaAddress for this view, or select the heap start and run 'Analyze Heap Starting "
                  "Here'.", error=True)
     return found
 
 
 def analyze_main_heap_command(bv: Any) -> Optional[HeapTask]:
     """Locate main_arena and its heap, then analyse it."""
+    _prepare(bv)
     main = _main_arena(bv)
     if main is None:
         return None
-    task = HeapTask(bv, "main heap", arena_addr=main, main_arena=main, discover=True)
-    task.start()
-    return task
+    return _start(bv, HeapTask(bv, "main heap", arena_addr=main, main_arena=main, discover=True))
 
 
 def analyze_all_arenas_command(bv: Any) -> Optional[HeapTask]:
     """Follow main_arena.next and analyse every arena with its heaps."""
+    _prepare(bv)
     main = _main_arena(bv)
     if main is None:
         return None
-    task = HeapTask(bv, "all arenas", main_arena=main, all_arenas=True)
-    task.start()
-    return task
+    return _start(bv, HeapTask(bv, "all arenas", main_arena=main, all_arenas=True))
 
 
-def inspect_arena_command(bv: Any, addr: int) -> HeapTask:
+def inspect_arena_command(bv: Any, addr: int) -> Optional[HeapTask]:
     """Decode the malloc_state at ``addr``, walk its bins and the heap(s) it owns."""
-    task = HeapTask(bv, f"arena at {addr:#x}", arena_addr=addr, main_arena=bn_adapter.find_main_arena(bv),
-                    discover=True)
-    task.start()
-    return task
+    _prepare(bv)
+    main = bn_adapter.find_main_arena(bv)
+    return _start(bv, HeapTask(bv, f"arena at {addr:#x}", arena_addr=addr, main_arena=main, discover=True))
 
 
-def inspect_tcache_command(bv: Any, addr: int) -> HeapTask:
+def inspect_tcache_command(bv: Any, addr: int) -> Optional[HeapTask]:
     """Decode the tcache_perthread_struct at ``addr`` (or the one whose chunk header is at ``addr``)."""
+    _prepare(bv)
     tcache, note = bn_adapter.tcache_from_selection(bv, addr)
-    task = HeapTask(bv, f"tcache at {tcache:#x}", tcache_addr=tcache, notes=(note,) if note else ())
-    task.start()
-    return task
+    return _start(bv, HeapTask(bv, f"tcache at {tcache:#x}", tcache_addr=tcache, notes=(note,) if note else ()))
 
 
-def _show_chunk(bv: Any, addr: int, *, user_pointer: bool) -> Optional[str]:
-    try:
+def _show_chunk(bv: Any, addr: int, *, user_pointer: bool) -> _CommandTask:
+    """Decode and show a chunk in a background task; its ``result`` is the Markdown text (``None`` on failure).
+
+    Reading the stored layout and, without one, searching the view for the
+    libc version string can take a while on a large view.
+    """
+    _prepare(bv)
+
+    def work(task: _CommandTask) -> str:
+        task.check_cancel("reading the chunk")
         view, params = bn_adapter.inspect_chunk_at(bv, addr, user_pointer=user_pointer)
-    except ParseError as exc:
-        _message(f"chunk at {addr:#x}: {exc}", error=True)
-        return None
-    text = format_chunk_view(view, params, links=True)
-    chunk = view.chunk
-    binaryninja.log_info(f"{TITLE}: chunk {chunk.addr:#x} size {chunk.size:#x} flags {chunk.flag_text()}"
-                         + (f"; {len(view.warnings)} warning(s)" if view.warnings else ""))
-    bn_adapter.show_report(bv, f"{TITLE}: chunk at {chunk.addr:#x}", text, format_chunk_view(view, params))
-    return text
+        text = format_chunk_view(view, params, links=True)
+        chunk = view.chunk
+        binaryninja.log_info(f"{TITLE}: chunk {chunk.addr:#x} size {chunk.size:#x} flags {chunk.flag_text()}"
+                             + (f"; {len(view.warnings)} warning(s)" if view.warnings else ""))
+        task.check_cancel("showing the chunk")
+        bn_adapter.show_report(bv, f"{TITLE}: chunk at {chunk.addr:#x}", text, format_chunk_view(view, params))
+        return text
+
+    return _run_command(f"chunk at {addr:#x}", work)
 
 
-def show_chunk_command(bv: Any, addr: int) -> Optional[str]:
+def show_chunk_command(bv: Any, addr: int) -> _CommandTask:
     """Decode the chunk header at ``addr`` and show it."""
     return _show_chunk(bv, addr, user_pointer=False)
 
 
-def show_user_chunk_command(bv: Any, addr: int) -> Optional[str]:
+def show_user_chunk_command(bv: Any, addr: int) -> _CommandTask:
     """Decode the chunk whose user pointer (malloc's return value) is ``addr``."""
     return _show_chunk(bv, addr, user_pointer=True)
 
@@ -518,75 +643,114 @@ NO_REPORT = ("No Heap Lens report is stored for this view yet. Run 'Analyze Heap
 SEPARATOR = "\n\n---\n\n"
 
 
-def show_last_report_command(bv: Any) -> Optional[str]:
+def show_last_report_command(bv: Any) -> _CommandTask:
     """Show the last report again (the full one from this session, else the stored summary).
 
     When the last command walked no heap (a tcache or arena inspection), the
-    heap-wide report before it is shown first, then the inspection.
+    heap-wide report before it is shown first, then the inspection.  Loading
+    and rendering run in a background task; its ``result`` is the Markdown
+    text (``None`` when there is no report).
     """
+    _prepare(bv)
     result = _remembered(bv)
-    if isinstance(result, (HeapReport, ArenaSet)):
-        markdown, plain, _ = _render(result)
-        wide = _remembered_wide(bv)
-        if wide is not None:
-            wide_markdown, wide_plain, _ = _render(wide)
-            markdown, plain = wide_markdown + SEPARATOR + markdown, wide_plain + SEPARATOR + plain
-    else:
+    wide = _remembered_wide(bv)
+
+    def work(task: _CommandTask) -> Optional[str]:
+        if isinstance(result, (HeapReport, ArenaSet)):
+            task.check_cancel("rendering the report")
+            markdown, plain, _ = _render(result)
+            if wide is not None:
+                wide_markdown, wide_plain, _ = _render(wide)
+                markdown, plain = wide_markdown + SEPARATOR + markdown, wide_plain + SEPARATOR + plain
+        else:
+            task.check_cancel("loading the stored report")
+            stored = bn_adapter.load_report(bv)
+            if stored is None:
+                _message(NO_REPORT)
+                return None
+            task.check_cancel("rendering the stored report")
+            markdown = format_stored_report(stored, links=True)
+            plain = format_stored_report(stored)
+            inspection = bn_adapter.load_inspection(bv)
+            if inspection is not None:
+                markdown += SEPARATOR + format_stored_report(inspection, links=True)
+                plain += SEPARATOR + format_stored_report(inspection)
+        task.check_cancel("showing the report")
+        bn_adapter.show_report(bv, f"{TITLE}: last report", markdown, plain)
+        return markdown
+
+    return _run_command("last report", work)
+
+
+def export_report_command(bv: Any) -> Optional[_CommandTask]:
+    """Write the last report as JSON (complete for this session's analysis, else the stored summary).
+
+    After an inspection that walked no heap, the heap-wide report is written
+    with the inspection under ``last_inspection``.  The file name is asked
+    for here, on the main thread; building and writing the JSON run in a
+    background task whose ``result`` is the path written (``None`` on
+    failure).  ``None`` is returned when there is nothing to export or the
+    dialog was cancelled.
+    """
+    _prepare(bv)
+    result = _remembered(bv)
+    stored: Optional[Dict[str, Any]] = None
+    if not isinstance(result, (HeapReport, ArenaSet)):
         stored = bn_adapter.load_report(bv)
         if stored is None:
             _message(NO_REPORT)
             return None
-        markdown = format_stored_report(stored, links=True)
-        plain = format_stored_report(stored)
-        inspection = bn_adapter.load_inspection(bv)
-        if inspection is not None:
-            markdown += SEPARATOR + format_stored_report(inspection, links=True)
-            plain += SEPARATOR + format_stored_report(inspection)
-    bn_adapter.show_report(bv, f"{TITLE}: last report", markdown, plain)
-    return markdown
-
-
-def export_report_command(bv: Any) -> Optional[str]:
-    """Write the last report as JSON (complete for this session's analysis, else the stored summary).
-
-    After an inspection that walked no heap, the heap-wide report is written
-    with the inspection under ``last_inspection``.
-    """
-    result = _remembered(bv)
-    if isinstance(result, (HeapReport, ArenaSet)):
-        data: Any = bn_adapter.result_to_dict(result, max_items=10_000_000)
-        wide = _remembered_wide(bv)
-        if wide is not None:
-            data = dict(bn_adapter.result_to_dict(wide, max_items=10_000_000), last_inspection=data)
-    else:
-        data = bn_adapter.load_report(bv)
-        if data is None:
-            _message(NO_REPORT)
-            return None
-        inspection = bn_adapter.load_inspection(bv)
-        if inspection is not None:
-            data = dict(data, last_inspection=inspection)
     path = binaryninja.get_save_filename_input("Export Heap Lens report as JSON", "json", "heap-lens-report.json")
     if not path:
         return None
     path = path.decode() if isinstance(path, bytes) else str(path)
-    try:
-        bn_adapter.write_json(path, data)
-    except OSError as exc:
-        _message(f"could not write {path}: {exc}", error=True)
-        return None
-    _message(f"Report written to {path}")
-    return path
+    wide = _remembered_wide(bv)
+
+    def work(task: _CommandTask) -> Optional[str]:
+        task.check_cancel("collecting the report")
+        if stored is None:
+            data: Any = bn_adapter.result_to_dict(result, max_items=10_000_000)
+            if wide is not None:
+                task.check_cancel("collecting the heap-wide report")
+                data = dict(bn_adapter.result_to_dict(wide, max_items=10_000_000), last_inspection=data)
+        else:
+            data = stored
+            inspection = bn_adapter.load_inspection(bv)
+            if inspection is not None:
+                data = dict(data, last_inspection=inspection)
+        task.check_cancel("writing the JSON file")
+        try:
+            bn_adapter.write_json(path, data, cancelled=task.is_cancelled)
+        except OSError as exc:
+            task.error = f"could not write {path}: {exc}"
+            _message(task.error, error=True)
+            return None
+        _message(f"Report written to {path}")
+        return path
+
+    return _run_command("export", work)
 
 
-def remove_annotations_command(bv: Any) -> int:
-    """Remove the comments, tags and applied structures Heap Lens added to this view."""
-    result = bn_adapter.clear_annotations(bv)
-    parts = [f"comments at {result.comments} address(es)", f"{result.tags} issue tag(s)"]
-    if result.types:
-        parts.append(f"{result.types} applied structure(s)")
-    _message("Removed " + ", ".join(parts) + ".")
-    return result.comments
+def remove_annotations_command(bv: Any) -> _CommandTask:
+    """Remove the comments, tags and applied structures Heap Lens added to this view.
+
+    Runs in a background task (one undo action); its ``result`` is the
+    number of addresses whose comments were cleaned.
+    """
+    _prepare(bv)
+
+    def work(task: _CommandTask) -> int:
+        task.check_cancel("removing the annotations")
+        result = bn_adapter.clear_annotations(bv)
+        parts = [f"comments at {result.comments} address(es)", f"{result.tags} issue tag(s)"]
+        if result.types:
+            parts.append(f"{result.types} applied structure(s)")
+        if result.type_names:
+            parts.append(f"{result.type_names} structure type(s)")
+        _message("Removed " + ", ".join(parts) + ".")
+        return result.comments
+
+    return _run_command("clear annotations", work)
 
 
 COMMANDS: List[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]]] = [

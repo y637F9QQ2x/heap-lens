@@ -14,11 +14,11 @@ Chunks table), also for tcache bins, whose stored pointers are user pointers
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .analysis import ArenaSet, HeapReport
 from .bins import KIND_FASTBIN, KIND_LARGEBIN, KIND_SMALLBIN, KIND_TCACHE, KIND_UNSORTED, BinWalk
-from .checks import ARENA_MAIN, ARENA_THREAD
+from .checks import ARENA_MAIN, ARENA_THREAD, SEVERITY_ERROR
 from .chunk import Chunk
 from .chunkview import ChunkView
 from .errors import ParseError
@@ -27,6 +27,7 @@ from .params import HeapParams, format_glibc_version, format_size_range
 
 __all__ = (
     "CHAIN_LEGEND",
+    "DEFAULT_MAX_ISSUES",
     "REPORT_FORMAT",
     "STATUS_LEGEND",
     "annotations_for",
@@ -53,14 +54,38 @@ CHAIN_LEGEND = (
 )
 STATUS_LEGEND = (
     "Status: ok = the whole list was walked; cycle = the list loops back on itself; unmapped = a link points to "
-    "memory that could not be read; null_link = a NULL link inside a circular bin; limit = the walk stopped at "
-    "heaplens.maxChainLength."
+    "memory that could not be read; null_link = a NULL link inside a circular bin; limit = the walk stopped when "
+    "the heap_lens.maxChainLength budget (shared by all lists) was used up."
 )
+DEFAULT_MAX_ISSUES = 2000
+"""Issue rows a Markdown report shows by default (errors first); the JSON export has them all."""
 
 
 def _cell(text: object) -> str:
     """Escape a value for a Markdown table cell."""
     return str(text).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+
+
+def _md_cell(text: object) -> str:
+    """:func:`_cell` that also neutralises links, inline HTML and code spans (for text read back from a view)."""
+    out = _cell(text)
+    for char in "[]<>`":
+        out = out.replace(char, "\\" + char)
+    return out
+
+
+def _shown_issues(issues: Sequence[Any], max_issues: int, is_error: Callable[[Any], bool]) -> Tuple[List[Any], int]:
+    """At most ``max_issues`` issues, errors before warnings, kept in their (address) order; and how many were cut."""
+    if len(issues) <= max_issues:
+        return list(issues), 0
+    errors = [position for position, issue in enumerate(issues) if is_error(issue)]
+    others = [position for position, issue in enumerate(issues) if not is_error(issue)]
+    chosen = set((errors + others)[:max_issues])
+    return [issue for position, issue in enumerate(issues) if position in chosen], len(issues) - len(chosen)
+
+
+def _more_issues_row(hidden: int) -> str:
+    return f"| ... | | | {hidden} more issue(s) not shown; export the report as JSON to see all |"
 
 
 def _addr(value: int, links: bool) -> str:
@@ -227,7 +252,8 @@ def _target_text(report: HeapReport) -> str:
     return f"{8 * params.ptrsize}-bit {params.endian}-endian, {version}, {alignment}, MINSIZE {params.minsize:#x}"
 
 
-def _report_body(report: HeapReport, *, max_chunks: int, max_chain: int, links: bool, level: int) -> List[str]:
+def _report_body(report: HeapReport, *, max_chunks: int, max_chain: int, links: bool, level: int,
+                 max_issues: int) -> List[str]:
     h2 = "#" * (level + 1)
     params = report.params
     out: List[str] = ["| Property | Value |", "|---|---|", f"| Target | {_target_text(report)} |"]
@@ -264,8 +290,11 @@ def _report_body(report: HeapReport, *, max_chunks: int, max_chain: int, links: 
     out += ["", f"{h2} Issues ({len(report.issues)})", ""]
     if report.issues:
         out += ["| Severity | Kind | Address | Detail |", "|---|---|---|---|"]
-        for issue in report.issues:
+        shown, hidden = _shown_issues(report.issues, max_issues, lambda issue: issue.severity == SEVERITY_ERROR)
+        for issue in shown:
             out.append(f"| {issue.severity} | {_cell(issue.kind)} | {_addr(issue.addr, links)} | {_cell(issue.detail)} |")
+        if hidden:
+            out.append(_more_issues_row(hidden))
     else:
         out.append("No inconsistencies found.")
 
@@ -324,18 +353,30 @@ def _report_body(report: HeapReport, *, max_chunks: int, max_chain: int, links: 
     return out
 
 
-def format_report(report: HeapReport, *, max_chunks: int = 2000, max_chain: int = 16, links: bool = False) -> str:
-    """Markdown report of a :class:`~.analysis.HeapReport`."""
+def format_report(report: HeapReport, *, max_chunks: int = 2000, max_chain: int = 16, links: bool = False,
+                  max_issues: int = DEFAULT_MAX_ISSUES) -> str:
+    """Markdown report of a :class:`~.analysis.HeapReport`.
+
+    At most ``max_issues`` issue rows are shown, errors first (the heading
+    keeps the total); ``max_chunks`` caps the chunk rows the same way.
+    """
     max_chunks = check_int("max_chunks", max_chunks, 0, 10_000_000)
     max_chain = check_int("max_chain", max_chain, 1, 1 << 20)
+    max_issues = check_int("max_issues", max_issues, 0, 10_000_000)
     out = ["# Heap Lens report", ""]
-    out += _report_body(report, max_chunks=max_chunks, max_chain=max_chain, links=links, level=1)
+    out += _report_body(report, max_chunks=max_chunks, max_chain=max_chain, links=links, level=1,
+                        max_issues=max_issues)
     return "\n".join(out) + "\n"
 
 
-def format_arena_set(arenas: ArenaSet, *, max_chunks: int = 500, max_chain: int = 16, links: bool = False) -> str:
-    """Markdown report of :func:`~.analysis.analyze_arenas`: a summary table, then one section per arena."""
+def format_arena_set(arenas: ArenaSet, *, max_chunks: int = 500, max_chain: int = 16, links: bool = False,
+                     max_issues: int = DEFAULT_MAX_ISSUES) -> str:
+    """Markdown report of :func:`~.analysis.analyze_arenas`: a summary table, then one section per arena.
+
+    ``max_chunks`` and ``max_issues`` apply to each arena's section.
+    """
     max_chunks = check_int("max_chunks", max_chunks, 0, 10_000_000)
+    max_issues = check_int("max_issues", max_issues, 0, 10_000_000)
     ring = ("the next ring closes at main_arena" if arenas.ring_status == "ok"
             else f"the next ring is broken: {arenas.ring_detail}")
     out = ["# Heap Lens report: all arenas", "",
@@ -350,7 +391,8 @@ def format_arena_set(arenas: ArenaSet, *, max_chunks: int = 500, max_chain: int 
     for report in arenas.reports:
         addr = report.arena_addr if report.arena_addr is not None else 0
         out += ["", f"## Arena {addr:#x} ({report.arena_kind or 'unknown kind'})", ""]
-        out += _report_body(report, max_chunks=max_chunks, max_chain=max_chain, links=links, level=2)
+        out += _report_body(report, max_chunks=max_chunks, max_chain=max_chain, links=links, level=2,
+                            max_issues=max_issues)
     return "\n".join(out) + "\n"
 
 
@@ -449,13 +491,17 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level: int) -> List[str]:
+def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level: int, max_issues: int) -> List[str]:
+    # Every string here comes from view metadata, which a crafted database can fill with anything: in
+    # the Markdown variant it is escaped so that it can add no links or HTML; links come only from
+    # _addr() over validated integers.
+    cell = _md_cell if links else _cell
     h2 = "#" * (level + 1)
     out = ["| Property | Value |", "|---|---|"]
     glibc = _text(data.get("glibc"))
     if glibc:
         source = _text(data.get("glibc_source"))
-        out.append(f"| glibc | {_cell(glibc)}{f' ({_cell(source)})' if source else ''} |")
+        out.append(f"| glibc | {cell(glibc)}{f' ({cell(source)})' if source else ''} |")
     ptrsize = _int(data.get("ptrsize"))
     if ptrsize:
         out.append(f"| Pointer size | {ptrsize} |")
@@ -466,22 +512,25 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
     detail = _text(data.get("walk_detail"))
     count = _int(data.get("chunk_count"))
     if count is not None:
-        out.append(f"| Chunks walked | {count}{f' ({_cell(detail)})' if detail else ''} |")
+        out.append(f"| Chunks walked | {count}{f' ({cell(detail)})' if detail else ''} |")
     errors, warnings = _int(data.get("error_count")) or 0, _int(data.get("warning_count")) or 0
     out.append(f"| Issues | {errors} error(s), {warnings} warning(s) |")
     notes = [note for note in data.get("notes", []) if isinstance(note, str)] if isinstance(
         data.get("notes"), list) else []
     if notes:
-        out += ["", f"{h2} Notes", ""] + [f"- {_cell(note)}" for note in notes]
+        out += ["", f"{h2} Notes", ""] + [f"- {cell(note)}" for note in notes]
     issues = [item for item in data.get("issues", []) if isinstance(item, Mapping)] if isinstance(
         data.get("issues"), list) else []
     out += ["", f"{h2} Issues ({len(issues)})", ""]
     if issues:
         out += ["| Severity | Kind | Address | Detail |", "|---|---|---|---|"]
-        for item in issues:
+        shown, hidden = _shown_issues(issues, max_issues, lambda item: _text(item.get("severity")) == SEVERITY_ERROR)
+        for item in shown:
             addr = _int(item.get("addr"))
-            out.append(f"| {_cell(_text(item.get('severity')))} | {_cell(_text(item.get('kind')))} | "
-                       f"{_addr(addr, links) if addr is not None else '?'} | {_cell(_text(item.get('detail')))} |")
+            out.append(f"| {cell(_text(item.get('severity')))} | {cell(_text(item.get('kind')))} | "
+                       f"{_addr(addr, links) if addr is not None else '?'} | {cell(_text(item.get('detail')))} |")
+        if hidden:
+            out.append(_more_issues_row(hidden))
     else:
         out.append("No inconsistencies found.")
     bins = [item for item in data.get("bins", []) if isinstance(item, Mapping)] if isinstance(
@@ -495,8 +544,8 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
             chain = " -> ".join(_addr(value, links) for value in entries[:16])
             if len(entries) > 16:
                 chain += f" -> ... (+{len(entries) - 16})"
-            out.append(f"| {_cell(_text(item.get('label')))} | {_cell(_text(item.get('size_class')))} | "
-                       f"{_int(item.get('count')) or 0} | {_cell(_text(item.get('status')))} | {_cell(chain or '(empty)')} |")
+            out.append(f"| {cell(_text(item.get('label')))} | {cell(_text(item.get('size_class')))} | "
+                       f"{_int(item.get('count')) or 0} | {cell(_text(item.get('status')))} | {_cell(chain or '(empty)')} |")
         out += ["", CHAIN_LEGEND, "", STATUS_LEGEND]
     else:
         out.append("All walked free lists are empty.")
@@ -510,7 +559,7 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
                 continue
             names = [name for name, bit in (("PREV_INUSE", 1), ("IS_MMAPPED", 2), ("NON_MAIN_ARENA", 4)) if flags & bit]
             out.append(f"| {_addr(addr, links)} | {size:#x} | {_cell('|'.join(names) or 'none')} | "
-                       f"{_cell(display_state(_text(state)))} |")
+                       f"{cell(display_state(_text(state)))} |")
         shown = min(len(chunks), max_chunks)
         total = count if count is not None else len(chunks)
         if total > shown:
@@ -518,15 +567,19 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
     return out
 
 
-def format_stored_report(data: object, *, max_chunks: int = 2000, links: bool = False) -> str:
+def format_stored_report(data: object, *, max_chunks: int = 2000, links: bool = False,
+                         max_issues: int = DEFAULT_MAX_ISSUES) -> str:
     """Render a dictionary made by :func:`report_to_dict` or :func:`arena_set_to_dict` (e.g. view metadata).
 
     Unknown or malformed entries are skipped; a value that is not a
-    dictionary raises :class:`~.errors.ParseError`.
+    dictionary raises :class:`~.errors.ParseError`.  With ``links`` the
+    stored text is escaped so that it renders as plain text.  At most
+    ``max_issues`` issue rows are shown per report, errors first.
     """
     if not isinstance(data, Mapping):
         raise ParseError("the stored report is not a dictionary")
     max_chunks = check_int("max_chunks", max_chunks, 0, 10_000_000)
+    max_issues = check_int("max_issues", max_issues, 0, 10_000_000)
     if data.get("kind") == "arenas":
         arenas = [item for item in data.get("arenas", []) if isinstance(item, Mapping)] if isinstance(
             data.get("arenas"), list) else []
@@ -536,10 +589,10 @@ def format_stored_report(data: object, *, max_chunks: int = 2000, links: bool = 
         for item in arenas:
             addr = _int(item.get("arena"))
             out += ["", f"## Arena {addr:#x}" if addr is not None else "## Arena", ""]
-            out += _stored_body(item, max_chunks=max_chunks, links=links, level=2)
+            out += _stored_body(item, max_chunks=max_chunks, links=links, level=2, max_issues=max_issues)
         return "\n".join(out) + "\n"
     out = ["# Heap Lens report (stored)", ""]
-    out += _stored_body(data, max_chunks=max_chunks, links=links, level=1)
+    out += _stored_body(data, max_chunks=max_chunks, links=links, level=1, max_issues=max_issues)
     return "\n".join(out) + "\n"
 
 

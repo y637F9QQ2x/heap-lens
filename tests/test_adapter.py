@@ -6,9 +6,10 @@ import binaryninja as bn
 import pytest
 
 from heap_lens import bn_adapter
-from heap_lens.core.analysis import AnalysisOptions
+from heap_lens.core.analysis import AnalysisOptions, analyze_heap
 from heap_lens.core.arena import encode_malloc_state
-from heap_lens.core.errors import ParseError
+from heap_lens.core.checks import Issue
+from heap_lens.core.errors import AnalysisCancelled, ParseError
 from heap_lens.core.memory import PagedMemory
 from heap_lens.core.params import DEFAULT_GLIBC, HeapParams
 from heap_lens.core.safe_linking import protect_ptr
@@ -85,9 +86,9 @@ def test_default_alignment(arch, size, version, expected):
 
 
 def test_setting_falls_back_when_unregistered():
-    assert bn_adapter.setting("heaplens.annotate", "bool", True) is True
-    assert bn_adapter.setting("heaplens.maxChunks", "int", 7) == 7
-    assert bn_adapter.setting("heaplens.glibcVersion", "str", "2.31") == "2.31"
+    assert bn_adapter.setting("heap_lens.annotate", "bool", True) is True
+    assert bn_adapter.setting("heap_lens.maxChunks", "int", 7) == 7
+    assert bn_adapter.setting("heap_lens.glibcVersion", "str", "2.31") == "2.31"
 
 
 def test_options_from_default_settings(settings_registered):
@@ -97,7 +98,7 @@ def test_options_from_default_settings(settings_registered):
     assert options.max_chunks == defaults.max_chunks and options.max_chain == defaults.max_chain
     assert options.tcache_bins is None and options.tcache_count is None and options.heap_max_size is None
     assert options.page_size == 4096 and options.trust_version is False and options.setting_notes == ()
-    assert "no version string was found" in options.version_source and "heaplens.glibcVersion" in options.version_source
+    assert "no version string was found" in options.version_source and "heap_lens.glibcVersion" in options.version_source
     assert options.alignment_source.startswith("default")
     i386 = bn_adapter.options_from_settings(bn.BinaryView(arch=bn.Architecture("x86", 4)))
     assert i386.ptrsize == 4 and i386.malloc_alignment == 16 and "x86" in i386.alignment_source
@@ -105,35 +106,35 @@ def test_options_from_default_settings(settings_registered):
 
 def test_options_from_custom_settings(settings_registered):
     settings = settings_registered
-    settings.set_string("heaplens.glibcVersion", "glibc 2.27")
-    settings.set_string("heaplens.safeLinking", "on")
-    settings.set_integer("heaplens.mallocAlignment", 32)
-    settings.set_integer("heaplens.maxChunks", 50_000_000)
-    settings.set_integer("heaplens.maxChainLength", 0)
-    settings.set_integer("heaplens.tcacheBins", 70)
-    settings.set_integer("heaplens.tcacheCount", 9)
-    settings.set_integer("heaplens.pageSize", 0x4000)
-    settings.set_integer("heaplens.heapMaxSize", 0x200000)
+    settings.set_string("heap_lens.glibcVersion", "glibc 2.27")
+    settings.set_string("heap_lens.safeLinking", "on")
+    settings.set_integer("heap_lens.mallocAlignment", 32)
+    settings.set_integer("heap_lens.maxChunks", 50_000_000)
+    settings.set_integer("heap_lens.maxChainLength", 0)
+    settings.set_integer("heap_lens.tcacheBins", 70)
+    settings.set_integer("heap_lens.tcacheCount", 9)
+    settings.set_integer("heap_lens.pageSize", 0x4000)
+    settings.set_integer("heap_lens.heapMaxSize", 0x200000)
     big = bn.BinaryView(arch=bn.Architecture("ppc", 4, bn.Endianness.BigEndian))
     options = bn_adapter.options_from_settings(big)
     assert options.glibc_version == (2, 27) and options.safe_linking is True and options.trust_version
-    assert options.version_source == "setting heaplens.glibcVersion"
+    assert options.version_source == "setting heap_lens.glibcVersion"
     assert options.malloc_alignment == 32 and options.endian == "big" and options.ptrsize == 4
-    assert options.alignment_source == "setting heaplens.mallocAlignment"
+    assert options.alignment_source == "setting heap_lens.mallocAlignment"
     assert options.max_chunks == 5_000_000 and options.max_chain == 1
     assert options.tcache_bins == 70 and options.tcache_count == 9
     assert options.page_size == 0x4000 and options.heap_max_size == 0x200000
-    settings.set_string("heaplens.safeLinking", "off")
+    settings.set_string("heap_lens.safeLinking", "off")
     assert bn_adapter.options_from_settings(big).safe_linking is False
 
 
 def test_invalid_settings_fall_back_with_warnings_and_notes(settings_registered):
     settings = settings_registered
-    settings.set_string("heaplens.glibcVersion", "banana")
-    settings.set_integer("heaplens.mallocAlignment", 12)
-    settings.set_string("heaplens.safeLinking", "maybe")
-    settings.set_integer("heaplens.pageSize", 5000)
-    settings.set_integer("heaplens.heapMaxSize", 0x30000)
+    settings.set_string("heap_lens.glibcVersion", "banana")
+    settings.set_integer("heap_lens.mallocAlignment", 12)
+    settings.set_string("heap_lens.safeLinking", "maybe")
+    settings.set_integer("heap_lens.pageSize", 5000)
+    settings.set_integer("heap_lens.heapMaxSize", 0x30000)
     options = bn_adapter.options_from_settings(bn.BinaryView())
     assert options.glibc_version == (2, 35) and options.malloc_alignment == 16 and options.safe_linking is None
     assert options.page_size == 4096 and options.heap_max_size is None and not options.trust_version
@@ -145,7 +146,7 @@ def test_invalid_settings_fall_back_with_warnings_and_notes(settings_registered)
 
 
 def test_glibc_version_detection():
-    banner = b"\x00" * 64 + b"GNU C Library (Ubuntu GLIBC 2.39-0ubuntu8.12) stable release version 2.39.\n"
+    banner = b"\x00" * 64 + b"GNU C Library (Example GLIBC 2.39-0example8.12) stable release version 2.39.\n"
     bv = bn.BinaryView(banner, start=0x7000)
     assert bn_adapter.detect_glibc_version(bv) == ((2, 39), "libc banner at 0x7040")
     path = bn.BinaryView(b"/lib/x86_64-linux-gnu/libc-2.27.so\x00", start=0x1000)
@@ -153,6 +154,34 @@ def test_glibc_version_detection():
     assert bn_adapter.detect_glibc_version(bn.BinaryView(b"nothing here", start=0)) is None
     decoy = bn.BinaryView(b"GNU C Library is great\x00" * 3, start=0)
     assert bn_adapter.detect_glibc_version(decoy) is None
+
+
+def _banner(version):
+    return f"GNU C Library (Example GLIBC {version}-0example1) stable release version {version}.\n\x00".encode()
+
+
+def test_glibc_version_in_read_only_memory_wins_over_planted_strings():
+    bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    bv.add_segment(0x555555559000, b"\x00" * 0x40 + _banner("2.23"))  # heap data: writable, comes first
+    bv.add_segment(0x7FFFF7DD0000, _banner("2.35"), flags=bn.SegmentFlag.SegmentReadable)  # libc .rodata
+    assert bn_adapter.detect_glibc_version(bv) == ((2, 35), "libc banner at 0x7ffff7dd0000")
+    assert not any(level == "warn" for level, _ in bn.LOG)
+
+
+def test_disagreeing_version_strings_in_writable_memory_are_not_trusted():
+    bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    bv.add_segment(0x555555559000, _banner("2.23"))
+    bv.add_segment(0x7FFFF7FF0000, _banner("2.35"))
+    assert bn_adapter.detect_glibc_version(bv) is None
+    warnings = [text for level, text in bn.LOG if level == "warn"]
+    assert len(warnings) == 1 and "disagree" in warnings[0] and "2.23 at 0x555555559000" in warnings[0]
+    agreeing = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    agreeing.add_segment(0x555555559000, _banner("2.35"))
+    agreeing.add_segment(0x7FFFF7FF0000, _banner("2.35"))
+    assert bn_adapter.detect_glibc_version(agreeing) == ((2, 35), "libc banner at 0x555555559000")
+    path_only = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    path_only.add_segment(0x1000, b"/lib/x86_64-linux-gnu/libc-2.27.so\x00")
+    assert bn_adapter.detect_glibc_version(path_only) == ((2, 27), "libc file name at 0x1016")
 
 
 def test_glibc_version_detection_survives_api_failures(settings_registered):
@@ -234,9 +263,9 @@ def test_find_symbols_and_address_parsing(settings_registered):
     bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x6800, "global_max_fast"))
     assert bn_adapter.find_main_arena(bv) == 0x7000 and bn_adapter.find_mp(bv) == 0x6000
     assert bn_adapter.find_global_max_fast(bv) == 0x6800
-    settings_registered.set_string("heaplens.mpAddress", "0x6100")
+    settings_registered.set_string("heap_lens.mpAddress", "0x6100")
     assert bn_adapter.find_mp(bv) == 0x6100
-    settings_registered.set_string("heaplens.mpAddress", "junk")
+    settings_registered.set_string("heap_lens.mpAddress", "junk")
     assert bn_adapter.find_mp(bv) == 0x6000 and any("mpAddress" in text for _, text in bn.LOG)
     other = bn.BinaryView()
     other.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x8000, "main_arena", raw_name="_main_arena_x"))
@@ -257,17 +286,17 @@ def test_resolve_arena_address(settings_registered):
     assert bn_adapter.resolve_arena_address(bv, prompt=False) is None
     bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, 0x7000, "main_arena"))
     assert bn_adapter.resolve_arena_address(bv) == 0x7000
-    settings_registered.set_string("heaplens.arenaAddress", "0x9000")
+    settings_registered.set_string("heap_lens.arenaAddress", "0x9000")
     assert bn_adapter.resolve_arena_address(bv) == 0x9000 and bn_adapter.arena_setting(bv) == 0x9000
-    settings_registered.set_string("heaplens.arenaAddress", "nonsense")
+    settings_registered.set_string("heap_lens.arenaAddress", "nonsense")
     assert bn_adapter.resolve_arena_address(bv) == 0x7000 and bn_adapter.arena_setting(bv) is None
     assert any("nonsense" in text for level, text in bn.LOG if level == "warn")
 
 
 def test_arena_address_setting_is_never_global(settings_registered):
-    schema = bn.Settings.schema["heaplens.arenaAddress"]
+    schema = bn.Settings.schema["heap_lens.arenaAddress"]
     assert schema["ignore"] == ["SettingsUserScope"]
-    assert bn.Settings.schema["heaplens.mpAddress"]["ignore"] == ["SettingsUserScope"]
+    assert bn.Settings.schema["heap_lens.mpAddress"]["ignore"] == ["SettingsUserScope"]
 
 
 def test_looks_like_thread_heap(settings_registered):
@@ -389,7 +418,7 @@ def test_analyze_view_respects_options_and_read_budget(settings_registered):
     tiny = bn_adapter.analyze_view(bv, heap_start=scenario.base, max_bytes=0x1000)
     # the first heap page uses up the budget: the arena cannot be read and the report says why
     assert "arena_unreadable" in {issue.kind for issue in tiny.issues}
-    assert any("read budget of 0x1000 bytes" in note and "heaplens.maxReadBytes" in note for note in tiny.notes)
+    assert any("read budget of 0x1000 bytes" in note and "heap_lens.maxReadBytes" in note for note in tiny.notes)
 
 
 def test_analyze_view_thread_heap_and_arenas(settings_registered):
@@ -417,7 +446,9 @@ def test_annotate_and_clear_round_trip(settings_registered):
     assert used.startswith("user note\n[heap-lens] chunk size=0x30 flags=PREV_INUSE state=in use")
     assert bv.get_comment_at(scenario["fast"]).startswith(
         "[heap-lens] chunk size=0x20 flags=PREV_INUSE state=free (fastbin[0])")
-    annotated = bv.query_metadata(bn_adapter.METADATA_ANNOTATED)
+    stored = bv.query_metadata(bn_adapter.METADATA_ANNOTATED)
+    assert set(stored) == {"version", "addresses"} and stored["version"] == bn_adapter.STATE_VERSION
+    annotated = stored["addresses"]
     assert annotated == sorted(annotated) and scenario["fast"] in annotated
     again = bn_adapter.annotate(bv, report)
     assert again.annotated == count and bv.get_comment_at(scenario["used1"]).count("[heap-lens]") == 1
@@ -440,7 +471,8 @@ def test_annotate_removes_stale_comments_and_tags_issues(settings_registered):
     assert bv.get_tag_type(bn_adapter.TAG_TYPE).icon == bn_adapter.TAG_ICON
     assert "double_free" in bv.get_tags_at(fast)[0].data
     bv.set_comment_at(0x4242, "[heap-lens] stale line from an old run\nmine")
-    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, bv.query_metadata(bn_adapter.METADATA_ANNOTATED) + [0x4242])
+    stored = bv.query_metadata(bn_adapter.METADATA_ANNOTATED)
+    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, dict(stored, addresses=stored["addresses"] + [0x4242]))
     # the same view after the corruption is gone: comments and tags follow the new result
     clean_scenario, clean_view = scenario_view()
     clean = bn_adapter.analyze_view(clean_view, heap_start=clean_scenario.base, arena_addr=clean_scenario.arena.addr)
@@ -478,6 +510,19 @@ def test_annotate_respects_limit_and_empty_reports(settings_registered):
         fresh.query_metadata(bn_adapter.METADATA_ANNOTATED)
 
 
+def test_issue_tags_stay_within_the_comment_budget(settings_registered):
+    from dataclasses import replace
+
+    scenario, bv = scenario_view()
+    report = bn_adapter.analyze_view(bv, heap_start=scenario.base, arena_addr=scenario.arena.addr)
+    planted = [scenario["used1"], scenario["fast"], scenario["used2"]]
+    report = replace(report, issues=tuple(Issue("double_free", addr, f"planted at {addr:#x}") for addr in planted))
+    result = bn_adapter.annotate(bv, report, max_comments=2)
+    assert result.annotated == 2 and result.tagged == 2 and len(bv.tagged_addresses) == 2
+    assert bv.tagged_addresses == sorted(planted[:2])  # the issue addresses come first in the budget
+    assert bv.query_metadata(bn_adapter.METADATA_TAGGED) == {"version": 1, "addresses": sorted(planted[:2])}
+
+
 def test_annotate_arena_sets(settings_registered):
     threads, bv = thread_view()
     arenas = bn_adapter.analyze_view_arenas(bv, threads.main.arena.addr)
@@ -490,9 +535,24 @@ def test_annotation_metadata_is_sanitised(settings_registered):
     scenario, bv = scenario_view()
     bv.store_metadata(bn_adapter.METADATA_ANNOTATED, "not a list")
     assert bn_adapter.clear_annotations(bv).comments == 0
-    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, [True, 2.5, "x", 0x10])
+    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, [True, 2.5, "x", 0x10])  # the plain list of release 1.0.0
     bv.set_comment_at(0x10, "[heap-lens] stale\nkeep")
     assert bn_adapter.clear_annotations(bv).comments == 1 and bv.get_comment_at(0x10) == "keep"
+    for broken in ({"version": "1", "addresses": [0x10]}, {"version": 0, "addresses": [0x10]},
+                   {"version": 1, "addresses": "x"}, {"addresses": [0x10]}):
+        bv.store_metadata(bn_adapter.METADATA_ANNOTATED, broken)
+        assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_ANNOTATED) == [], broken
+    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, {"version": 1, "addresses": [0x10, True, "x"]})
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_ANNOTATED) == [0x10]
+
+
+def test_annotation_state_of_a_newer_version_is_ignored(settings_registered):
+    _, bv = scenario_view()
+    bv.store_metadata(bn_adapter.METADATA_TAGGED, {"version": 2, "addresses": [0x10], "more": True})
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_TAGGED) == []
+    assert any(level == "warn" and "newer Heap Lens (version 2)" in text for level, text in bn.LOG)
+    bv.store_metadata(bn_adapter.METADATA_TYPEDEFS, {"version": 2, "types": {"heap_info": "struct heap_info {};"}})
+    assert bn_adapter._recorded_types(bv) == {}
 
 
 def test_undo_group_without_transactions(settings_registered):
@@ -519,10 +579,10 @@ def test_apply_types_and_clear(settings_registered):
     assert str(bv.get_data_var_at(threads.arena.addr).type) == "struct malloc_state"
     assert str(bv.get_data_var_at(threads.heap_infos[0]).type) == "struct heap_info"
     assert bv.get_type_by_name("malloc_chunk") is not None
-    assert bv.query_metadata(bn_adapter.METADATA_TYPED) == sorted(
-        [threads.arena.addr, threads.heap_infos[0], report.tcache.addr])
+    stored = bv.query_metadata(bn_adapter.METADATA_TYPED)
+    assert stored == {"version": 1, "addresses": sorted([threads.arena.addr, threads.heap_infos[0], report.tcache.addr])}
     bv.define_user_data_var(0x5000, "int32_t")
-    bv.store_metadata(bn_adapter.METADATA_TYPED, bv.query_metadata(bn_adapter.METADATA_TYPED) + [0x5000, 0x6000])
+    bv.store_metadata(bn_adapter.METADATA_TYPED, dict(stored, addresses=stored["addresses"] + [0x5000, 0x6000]))
     cleared = bn_adapter.clear_annotations(bv)
     assert cleared.types == 3 and bv.get_data_var_at(0x5000) is not None  # not ours: kept
     assert bv.get_data_var_at(threads.arena.addr) is None
@@ -543,6 +603,87 @@ def test_apply_types_reuses_existing_types_and_survives_failures(settings_regist
     empty = bn_adapter.analyze_view(bv, heap_start=scenario.base, options=AnalysisOptions(max_chunks=1),
                                     main_arena=0x10)
     assert bn_adapter.apply_types(bv, empty) == 0 or empty.tcache is not None
+
+
+def test_apply_types_names_num_slots_of_a_glibc_2_42_tcache(settings_registered):
+    scenario = standard_heap(HeapParams(glibc_version=(2, 42)))
+    _, bv = scenario_view(scenario)
+    report = bn_adapter.analyze_view(bv, heap_start=scenario.base, arena_addr=scenario.arena.addr,
+                                     options=AnalysisOptions(glibc_version=(2, 42)))
+    assert report.tcache is not None and report.tcache.slots
+    sources = []
+    parse = bv.parse_types_from_string
+
+    def recording(text, *args, **kwargs):
+        sources.append(text)
+        return parse(text, *args, **kwargs)
+
+    bv.parse_types_from_string = recording
+    assert bn_adapter.apply_types(bv, report) > 0
+    assert "uint16_t num_slots[76];" in sources[0] and "counts[" not in sources[0]
+
+
+def test_apply_types_redefines_only_its_own_types(settings_registered):
+    old = standard_heap(HeapParams(glibc_version=(2, 27)))
+    old_report = analyze_heap(old.memory(), old.base, arena_addr=old.arena.addr,
+                              options=AnalysisOptions(glibc_version=(2, 27)))
+    new, bv = scenario_view()  # glibc 2.35
+    new_report = analyze_heap(new.memory(), new.base, arena_addr=new.arena.addr)
+    user_type = bn.Type("struct malloc_state /* from DWARF */")
+    bv.define_user_type("malloc_state", user_type)
+    assert bn_adapter.apply_types(bv, old_report) > 0
+    first = bv.get_type_by_name("tcache_perthread_struct")
+    stored = bv.query_metadata(bn_adapter.METADATA_TYPEDEFS)
+    assert stored["version"] == bn_adapter.STATE_VERSION
+    recorded = stored["types"]
+    assert "uint8_t counts[64];" in recorded["tcache_perthread_struct"] and "malloc_state" not in recorded
+    assert bn_adapter.apply_types(bv, new_report) > 0  # the version changed: Heap Lens' own type is redefined
+    assert bv.get_type_by_name("tcache_perthread_struct") is not first
+    recorded = bv.query_metadata(bn_adapter.METADATA_TYPEDEFS)["types"]
+    assert "uint16_t counts[64];" in recorded["tcache_perthread_struct"]
+    assert bv.get_type_by_name("malloc_state") is user_type  # never replaced
+    unchanged = bv.get_type_by_name("malloc_chunk")
+    bn_adapter.apply_types(bv, new_report)
+    assert bv.get_type_by_name("malloc_chunk") is unchanged  # same layout: left as it is
+    cleared = bn_adapter.clear_annotations(bv)
+    assert cleared.type_names == len(recorded) and bv.get_type_by_name("tcache_perthread_struct") is None
+    assert bv.get_type_by_name("malloc_state") is user_type
+    with pytest.raises(KeyError):
+        bv.query_metadata(bn_adapter.METADATA_TYPEDEFS)
+
+
+def test_corrupt_stored_metadata_is_ignored(settings_registered):
+    class Corrupt(bn.BinaryView):
+        def query_metadata(self, key):
+            raise RecursionError("maximum recursion depth exceeded while converting the metadata")
+
+    bv = Corrupt()
+    assert bn_adapter.load_report(bv) is None and bn_adapter.load_inspection(bv) is None
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_ANNOTATED) == []
+    assert bn_adapter.clear_annotations(bv) == bn_adapter.ClearResult(0, 0, 0, 0)
+    assert bn_adapter.has_heap_wide_report(bv) is False and bn_adapter.stored_layout(bv, 8, "little") is None
+    assert any(level == "warn" and "ignoring unreadable heap_lens.report metadata" in text for level, text in bn.LOG)
+
+
+def test_reports_in_another_format_are_not_used(settings_registered):
+    bv = bn.BinaryView()
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"format": 3, "glibc": "2.35", "malloc_alignment": 16})
+    assert bn_adapter.load_report(bv) is None and bn_adapter.stored_layout(bv, 8, "little") is None
+    assert any(level == "warn" and "newer Heap Lens (format 3)" in text for level, text in bn.LOG)
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"format": 2, "glibc": "2.35", "malloc_alignment": 16})
+    assert bn_adapter.load_report(bv)["glibc"] == "2.35" and bn_adapter.stored_layout(bv, 8, "little") is not None
+    bv.store_metadata(bn_adapter.METADATA_INSPECTION, {"format": 1, "tcache_key": 5})
+    assert bn_adapter.load_inspection(bv) is None
+
+
+def test_write_json_builds_the_text_before_opening_the_file(tmp_path):
+    data = {"items": list(range(5000))}
+    target = tmp_path / "report.json"
+    with pytest.raises(AnalysisCancelled):
+        bn_adapter.write_json(str(target), data, cancelled=lambda: True)
+    assert not target.exists()  # cancelled while building the text: no file at all
+    bn_adapter.write_json(str(target), data, cancelled=lambda: False)
+    assert target.read_text(encoding="utf-8") == json.dumps(data, indent=1, sort_keys=True) + "\n"
 
 
 def test_store_load_and_show_report(settings_registered, tmp_path):
@@ -596,3 +737,171 @@ def test_find_arena_for_heap_is_bounded(settings_registered, monkeypatch):
     scenario, bv = scenario_view(symbol=False)
     monkeypatch.setattr(bn_adapter, "DISCOVERY_MAX_CHUNKS", 3)  # the walk cannot reach the top chunk
     assert bn_adapter.find_arena_for_heap(bv, scenario.base) is None
+
+
+# --- what release 1.0.0 stored under "heaplens.*" ------------------------------------------------
+
+
+def test_legacy_key():
+    assert bn_adapter.legacy_key("heap_lens.report") == "heaplens.report"
+    assert bn_adapter.legacy_key("heap_lens.maxChunks") == "heaplens.maxChunks"
+    assert bn_adapter.legacy_key("other.key") == "other.key" and bn_adapter.legacy_key("heap_lens") == "heap_lens"
+
+
+def test_view_metadata_of_release_1_0_0_is_read_and_moved(settings_registered):
+    scenario, bv = scenario_view()
+    report = bn_adapter.result_to_dict(bn_adapter.analyze_view(bv, heap_start=scenario.base,
+                                                               arena_addr=scenario.arena.addr))
+    bv.store_metadata("heaplens.report", report)
+    bv.store_metadata("heaplens.inspection", {"format": 2, "tcache_key": 7})
+    bv.store_metadata("heaplens.tagged", [scenario["fast"]])
+    bv.store_metadata("heaplens.typed", [scenario.arena.addr])
+    bv.store_metadata("heaplens.typedefs", {"heap_info": "struct heap_info {};"})
+    # before the move, the old keys are read in place
+    assert bn_adapter.load_report(bv) == report and bn_adapter.load_inspection(bv)["tcache_key"] == 7
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_TAGGED) == [scenario["fast"]]
+    assert bn_adapter._recorded_types(bv) == {"heap_info": "struct heap_info {};"}
+    moved = bn_adapter.migrate_view_state(bv)
+    assert moved == [bn_adapter.METADATA_REPORT, bn_adapter.METADATA_INSPECTION, bn_adapter.METADATA_TAGGED,
+                     bn_adapter.METADATA_TYPED, bn_adapter.METADATA_TYPEDEFS]
+    assert not any(key.startswith("heaplens.") for key in bv.metadata)
+    assert bv.query_metadata(bn_adapter.METADATA_TAGGED) == {"version": 1, "addresses": [scenario["fast"]]}
+    assert bv.query_metadata(bn_adapter.METADATA_TYPEDEFS) == {"version": 1,
+                                                               "types": {"heap_info": "struct heap_info {};"}}
+    assert bn_adapter.load_report(bv) == report
+    assert any("kept 5 item(s) of view metadata stored by an older version" in text for _, text in bn.LOG)
+    assert bn_adapter.migrate_view_state(bv) == []  # once per view and session
+    bv.store_metadata("heaplens.annotated", [1])  # written later by an older release: no longer looked at
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_ANNOTATED) == []
+    cleared = bn_adapter.clear_annotations(bv)
+    assert cleared.tags == 1 and cleared.type_names == 1 and "heaplens.annotated" not in bv.metadata
+
+
+def test_moving_view_metadata_keeps_the_current_key_and_survives_bad_values(settings_registered):
+    _, bv = scenario_view()
+    bv.store_metadata("heaplens.report", {"format": 2, "glibc": "2.27"})
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"format": 2, "glibc": "2.35"})
+    bv.store_metadata("heaplens.annotated", "not a list")  # moved as it is; readers ignore it
+    assert bn_adapter.migrate_view_state(bv) == [bn_adapter.METADATA_ANNOTATED]
+    assert bn_adapter.load_report(bv)["glibc"] == "2.35" and "heaplens.report" in bv.metadata
+    assert bn_adapter._stored_addresses(bv, bn_adapter.METADATA_ANNOTATED) == []
+
+    class Corrupt(bn.BinaryView):
+        def query_metadata(self, key):
+            if key.startswith("heaplens."):
+                raise RecursionError("too deep")
+            return super().query_metadata(key)
+
+    broken = Corrupt()
+    broken.store_metadata("heaplens.tagged", [1])
+    assert bn_adapter.migrate_view_state(broken) == []
+    assert any("could not read the heaplens.tagged metadata" in text for _, text in bn.LOG)
+
+    class Unreadable(bn.BinaryView):
+        def query_metadata(self, key):
+            if key.startswith("heap_lens."):
+                raise RecursionError("too deep")
+            return super().query_metadata(key)
+
+    stuck = Unreadable()
+    stuck.store_metadata("heaplens.tagged", [1])
+    assert bn_adapter.migrate_view_state(stuck) == [] and "heaplens.tagged" in stuck.metadata
+
+    class Unwritable(bn.BinaryView):
+        def store_metadata(self, key, md, flags=None, isAuto=None):
+            if key.startswith("heap_lens."):
+                raise ValueError("read-only database")
+            return super().store_metadata(key, md, flags, isAuto)
+
+        def remove_metadata(self, key):
+            raise RuntimeError("read-only database")
+
+    frozen = Unwritable()
+    frozen.store_metadata("heaplens.tagged", [1])
+    assert bn_adapter.migrate_view_state(frozen) == [] and "heaplens.tagged" in frozen.metadata
+    assert any("could not move the heaplens.tagged metadata" in text for _, text in bn.LOG)
+    bn_adapter._remove(frozen, bn_adapter.METADATA_TAGGED)  # a failing removal is only logged
+    assert any("could not remove the heap_lens.tagged metadata" in text for _, text in bn.LOG)
+
+    class NoSession:
+        file = None
+
+        def __init__(self):
+            self.data = {"heaplens.tagged": [3]}
+
+        def query_metadata(self, key):
+            return self.data[key]
+
+        def store_metadata(self, key, md):
+            self.data[key] = md
+
+        def remove_metadata(self, key):
+            self.data.pop(key, None)
+
+    plain = NoSession()
+    assert bn_adapter.migrate_view_state(plain) == [bn_adapter.METADATA_TAGGED]
+    plain.data["heaplens.typed"] = [4]  # without a session nothing is cached: looked at again
+    assert bn_adapter._stored_addresses(plain, bn_adapter.METADATA_TYPED) == [4]
+    assert bn_adapter.migrate_view_state(plain) == [bn_adapter.METADATA_TYPED]
+
+
+def test_migration_cache_is_bounded(settings_registered):
+    views = [bn.BinaryView() for _ in range(bn_adapter.MIGRATION_CACHE_LIMIT + 3)]
+    for view in views:
+        bn_adapter.migrate_view_state(view)
+    assert len(bn_adapter._MIGRATED) <= bn_adapter.MIGRATION_CACHE_LIMIT
+
+
+def test_settings_migration_edges(settings_registered):
+    with pytest.raises(ParseError, match="unknown settings scope"):
+        bn_adapter.migrate_settings([], "SettingsDefaultScope")
+
+    class Unreadable:
+        def serialize_settings(self, resource=None, scope=None):
+            raise RuntimeError("no settings file")
+
+    assert bn_adapter.migrate_settings([("heap_lens.annotate", {"type": "boolean"})], "SettingsUserScope",
+                                       settings=Unreadable()) == []
+
+    class Nested:
+        written = []
+
+        def serialize_settings(self, resource=None, scope=None):
+            return json.dumps({"heaplens": {"maxComments": 12.0, "pageSize": float("nan"), "annotate": True}})
+
+        def set_integer(self, key, value, resource=None, scope=None):
+            Nested.written.append((key, value))
+            return True
+
+        def set_bool(self, key, value, resource=None, scope=None):
+            raise RuntimeError("not writable")
+
+    definitions = [("heap_lens.maxComments", {"type": "number", "minValue": 0, "maxValue": 100}),
+                   ("heap_lens.pageSize", {"type": "number"}),
+                   ("heap_lens.annotate", {"type": "boolean"}),
+                   ("heap_lens.arenaAddress", {"type": "string", "ignore": ["SettingsUserScope"]})]
+    assert bn_adapter.migrate_settings(definitions, "SettingsUserScope", settings=Nested()) == [
+        "heap_lens.maxComments"]
+    assert Nested.written == [("heap_lens.maxComments", 12)]
+    assert bn_adapter._carried_value({"type": "array"}, [1]) is None
+    assert bn_adapter._carried_value({"type": "string", "enum": ["a"]}, "a") == "a"
+    assert bn_adapter._carried_value({"type": "number"}, True) is None
+
+    class NotADocument:
+        def serialize_settings(self, resource=None, scope=None):
+            return "[1, 2]"
+
+    assert bn_adapter._scope_values(NotADocument(), None) == {}
+
+
+def test_reports_of_release_1_0_0_name_the_version_setting_the_old_way(settings_registered):
+    bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {
+        "glibc": "2.27", "malloc_alignment": 16, "glibc_source": "setting heaplens.glibcVersion",
+        "requested_glibc": "2.27", "requested_glibc_source": "setting heaplens.glibcVersion"})
+    settings_registered.set_string("heap_lens.glibcVersion", "2.27")
+    layout = bn_adapter.stored_layout(bv, 8, "little")
+    assert layout.source == bn_adapter.SETTING_VERSION_SOURCE
+    assert layout.requested == ((2, 27), bn_adapter.SETTING_VERSION_SOURCE)
+    opts = bn_adapter.options_from_settings(bv, detect=False)
+    assert bn_adapter.setting_changed_since(opts, layout) is False  # the same setting, not changed since

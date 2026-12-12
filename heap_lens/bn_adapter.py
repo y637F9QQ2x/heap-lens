@@ -6,13 +6,16 @@ This is the only module besides :mod:`.plugin` that imports
 readable segment can be followed and an unreadable page only leaves a hole.
 Writing is limited to address comments (marked with :data:`COMMENT_MARKER`
 so they can be removed again), data tags of the :data:`TAG_TYPE` type,
-optionally the glibc structure types, and view metadata.
+optionally the glibc structure types, and view metadata.  Stored metadata is
+read tolerantly: unreadable values and reports in another format are
+ignored.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -23,7 +26,7 @@ from .core.bins import MAX_CHAIN_LIMIT
 from .core.cdecls import STRUCT_NAMES, c_declarations
 from .core.chunk import MAX_CHUNKS_LIMIT, WALK_END, Chunk, parse_chunk, read_chunk as core_read_chunk, walk_heap
 from .core.chunkview import ChunkView, inspect_chunk
-from .core.errors import ParseError
+from .core.errors import AnalysisCancelled, ParseError
 from .core.heaps import heap_for_ptr, read_heap_info
 from .core.memory import ByteReader, Memory, PagedMemory
 from .core.params import (
@@ -37,17 +40,22 @@ from .core.params import (
     parse_glibc_version,
 )
 from .core.progress import as_ticker
-from .core.report import annotations_for, annotations_for_set, arena_set_to_dict, report_to_dict
+from .core.report import REPORT_FORMAT, annotations_for, annotations_for_set, arena_set_to_dict, report_to_dict
 from .core.version import BANNER_MARKER, LIBC_PATH_MARKER, version_from_banner, version_from_path
 
 __all__ = [
     "COMMENT_MARKER",
     "DEFAULT_MAX_READ",
+    "LEGACY_SETTINGS_GROUP",
     "METADATA_ANNOTATED",
     "METADATA_INSPECTION",
+    "METADATA_KEYS",
     "METADATA_REPORT",
     "METADATA_TAGGED",
     "METADATA_TYPED",
+    "METADATA_TYPEDEFS",
+    "SETTINGS_GROUP",
+    "STATE_VERSION",
     "TAG_TYPE",
     "AnnotateResult",
     "StoredLayout",
@@ -68,9 +76,13 @@ __all__ = [
     "has_heap_wide_report",
     "inspect_chunk_at",
     "is_partial",
+    "legacy_key",
     "load_inspection",
     "load_report",
     "looks_like_thread_heap",
+    "migrate_settings",
+    "migrate_view_settings",
+    "migrate_view_state",
     "options_from_settings",
     "parse_address_text",
     "read_chunk",
@@ -90,11 +102,23 @@ __all__ = [
 ]
 
 COMMENT_MARKER = "[heap-lens]"
-METADATA_REPORT = "heaplens.report"
-METADATA_INSPECTION = "heaplens.inspection"
-METADATA_ANNOTATED = "heaplens.annotated"
-METADATA_TAGGED = "heaplens.tagged"
-METADATA_TYPED = "heaplens.typed"
+SETTINGS_GROUP = "heap_lens"
+"""The settings group, and the prefix of every settings key and view metadata key."""
+LEGACY_SETTINGS_GROUP = "heaplens"
+"""The group and prefix release 1.0.0 used; what it stored there is carried over (see :func:`legacy_key`)."""
+STATE_VERSION = 1
+"""Version of the documents Heap Lens keeps in view metadata besides the reports (which carry ``format``)."""
+METADATA_REPORT = "heap_lens.report"
+METADATA_INSPECTION = "heap_lens.inspection"
+METADATA_ANNOTATED = "heap_lens.annotated"
+METADATA_TAGGED = "heap_lens.tagged"
+METADATA_TYPED = "heap_lens.typed"
+METADATA_TYPEDEFS = "heap_lens.typedefs"
+"""``{"version": 1, "types": {type name: C source}}``: the structure types Heap Lens itself defined."""
+METADATA_KEYS = (METADATA_REPORT, METADATA_INSPECTION, METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED,
+                 METADATA_TYPEDEFS)
+ADDRESS_KEYS = (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED)
+"""Keys holding ``{"version": 1, "addresses": [...]}`` (release 1.0.0 stored a plain list)."""
 TAG_TYPE = "Heap Lens issue"
 TAG_ICON = "HL"
 DEFAULT_MAX_READ = 256 * 1024 * 1024
@@ -104,9 +128,14 @@ GLOBAL_MAX_FAST_SYMBOLS = ("global_max_fast",)
 MAX_VERSION_HITS = 8
 SUPPORTED_GLIBC = tuple(f"2.{minor}" for minor in range(17, 45))
 DETECTION_CACHE_LIMIT = 16
-SETTING_VERSION_SOURCE = "setting heaplens.glibcVersion"
+SETTING_VERSION_SOURCE = "setting heap_lens.glibcVersion"
+LEGACY_SETTING_VERSION_SOURCE = "setting heaplens.glibcVersion"
+"""How reports stored by release 1.0.0 name the same setting."""
 # session id -> (view extent fingerprint at detection time, detection result)
 _DETECTED: Dict[int, Tuple[Tuple[int, int, int], Optional[Tuple[Tuple[int, int], str]]]] = {}
+MIGRATION_CACHE_LIMIT = 64
+# (session id, view type) of the views whose metadata migrate_view_state() already looked at in this session
+_MIGRATED: Dict[Tuple[int, str], bool] = {}
 
 Result = Union[HeapReport, ArenaSet]
 
@@ -186,39 +215,181 @@ def setting(key: str, kind: str, default: Any, bv: Any = None, settings: Any = N
     return str(store.get_string(key, bv))
 
 
+def legacy_key(key: str) -> str:
+    """The name release 1.0.0 used for a settings or metadata ``key`` (``heap_lens.x`` -> ``heaplens.x``)."""
+    group, dot, name = key.partition(".")
+    return f"{LEGACY_SETTINGS_GROUP}.{name}" if dot and group == SETTINGS_GROUP else key
+
+
+_SETTERS = {"boolean": "set_bool", "number": "set_integer", "string": "set_string"}
+_SCOPES = ("SettingsUserScope", "SettingsProjectScope", "SettingsResourceScope")
+
+
+def _scope_values(settings: Any, scope: Any, resource: Any = None) -> Dict[str, Any]:
+    """The values saved in one settings scope (empty when they cannot be read)."""
+    try:
+        raw = settings.serialize_settings(resource, scope)
+        data = json.loads(raw) if raw else {}
+    except Exception:  # an unreadable scope simply has nothing to carry over
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _saved(data: Dict[str, Any], key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` of ``key`` in a flat or a group-nested settings document."""
+    if key in data:
+        return True, data[key]
+    node: Any = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _carried_value(properties: Dict[str, Any], value: Any) -> Any:
+    """``value`` converted for a setting with ``properties``, or ``None`` when it does not fit."""
+    kind = properties.get("type")
+    if kind == "boolean":
+        return value if isinstance(value, bool) else None
+    if kind == "string":
+        if not isinstance(value, str):
+            return None
+        return value if "enum" not in properties or value in properties["enum"] else None
+    if kind != "number" or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    number = int(value)
+    return _clamp(number, int(properties.get("minValue", number)), int(properties.get("maxValue", number)))
+
+
+def migrate_settings(definitions: Sequence[Tuple[str, Dict[str, Any]]], scope_name: str, *, resource: Any = None,
+                     settings: Any = None) -> List[str]:
+    """Carry values saved under the keys of release 1.0.0 (``heaplens.*``) over to the current keys.
+
+    For each ``(key, properties)`` in ``definitions`` whose scope ``scope_name``
+    is not ignored: a value saved in that scope under :func:`legacy_key` is
+    copied to ``key`` unless ``key`` already has a value there, so running it
+    again changes nothing.  Values of the wrong type are skipped (with a log
+    line) and numbers are clamped to the setting's range.  The old entries
+    stay where they are.  ``resource`` is the view for the project and
+    resource scopes.  Returns the keys written.
+    """
+    if scope_name not in _SCOPES:
+        raise ParseError(f"unknown settings scope {scope_name!r}")
+    scope = getattr(getattr(binaryninja, "SettingsScope", None), scope_name, None)
+    if scope is None:
+        return []
+    store = settings if settings is not None else binaryninja.Settings()
+    saved = _scope_values(store, scope, resource)
+    written: List[str] = []
+    for key, properties in definitions:
+        if scope_name in properties.get("ignore", ()) or _saved(saved, key)[0]:
+            continue
+        found, value = _saved(saved, legacy_key(key))
+        if not found:
+            continue
+        value = _carried_value(properties, value)
+        if value is None:
+            binaryninja.log_warn(f"Heap Lens: ignored the old setting {legacy_key(key)} (unexpected value)")
+            continue
+        try:
+            done = getattr(store, _SETTERS[properties["type"]])(key, value, resource, scope)
+        except Exception:  # a setting that cannot be written is left at its default
+            done = False
+        if done:
+            written.append(key)
+    if written:
+        binaryninja.log_info(f"Heap Lens: kept {len(written)} setting(s) saved by an older version "
+                             f"({', '.join(written)})")
+    return written
+
+
+def migrate_view_settings(bv: Any, definitions: Sequence[Tuple[str, Dict[str, Any]]],
+                          settings: Any = None) -> List[str]:
+    """:func:`migrate_settings` for the resource scope of ``bv`` (its database) and its project scope."""
+    written: List[str] = []
+    for scope_name in ("SettingsResourceScope", "SettingsProjectScope"):
+        written += migrate_settings(definitions, scope_name, resource=bv, settings=settings)
+    return written
+
+
 def _clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
-def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS) -> Iterator[int]:
+def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS,
+          skip: Optional[Tuple[int, int]] = None) -> Iterator[int]:
+    """Addresses of ``marker`` in the view, lowest first, at most ``limit``.
+
+    Hits inside ``skip`` (``[start, end)``) are passed over without counting
+    toward ``limit``: the search continues at ``skip``'s end.
+    """
     finder = getattr(bv, "find_next_data", None)
     if not callable(finder):
         return
     position = int(getattr(bv, "start", 0) or 0)
     end = int(getattr(bv, "end", 0) or 0)
-    for _ in range(limit):
+    count = 0
+    while count < limit:
         try:
             found = finder(position, marker)
         except Exception:  # a failed search simply finds nothing
             return
         if found is None or not isinstance(found, int) or found < position or (end and found >= end):
             return
+        if skip is not None and skip[0] <= found < skip[1]:
+            position = skip[1]  # beyond found, so the search always moves on
+            continue
         yield found
+        count += 1
         position = found + 1
 
 
+def _read_only_segment(bv: Any, addr: int) -> bool:
+    """True when ``addr`` lies in a segment that is not writable (libc's read-only data)."""
+    try:
+        segment = bv.get_segment_at(addr)
+    except Exception:  # an unknown segment proves nothing
+        return False
+    return segment is not None and not getattr(segment, "writable", True)
+
+
 def detect_glibc_version(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
-    """glibc version announced in the view (libc banner, else a ``libc-2.NN.so`` file name)."""
+    """glibc version announced in the view (libc banner, else a ``libc-2.NN.so`` file name).
+
+    A version string in a read-only segment (libc's ``.rodata``) is used at
+    once.  Strings in writable memory, which a process can plant, or in a view
+    without segments are used only when they all name the same version;
+    otherwise the version is not trusted (``None``, with a warning) and the
+    analysis corrects its default from the data.  File names are searched
+    only when no banner names a version.
+    """
+    has_segments = bool(list(getattr(bv, "segments", None) or []))
     for marker, parse, what in ((BANNER_MARKER, version_from_banner, "libc banner"),
                                 (LIBC_PATH_MARKER, version_from_path, "libc file name")):
+        collected: List[Tuple[Tuple[int, int], int]] = []
         for addr in _hits(bv, marker):
             try:
                 data = bytes(bv.read(addr, 256) or b"")
             except Exception:
                 continue
             version = parse(data)
-            if version is not None:
+            if version is None:
+                continue
+            if has_segments and _read_only_segment(bv, addr):
                 return version, f"{what} at {addr:#x}"
+            collected.append((version, addr))
+        if not collected:
+            continue
+        if len({version for version, _ in collected}) == 1:
+            version, addr = collected[0]
+            return version, f"{what} at {addr:#x}"
+        shown = ", ".join(f"{format_glibc_version(version)} at {addr:#x}" for version, addr in collected)
+        binaryninja.log_warn(f"Heap Lens: libc version strings in the view disagree ({shown}); the version is not "
+                             f"trusted")
+        return None
     return None
 
 
@@ -271,26 +442,26 @@ def options_from_settings(
     detect: bool = True,
     detector: Optional[Callable[[Any], Optional[Tuple[Tuple[int, int], str]]]] = None,
 ) -> AnalysisOptions:
-    """Build :class:`~.core.analysis.AnalysisOptions` from the view and the ``heaplens.*`` settings.
+    """Build :class:`~.core.analysis.AnalysisOptions` from the view and the ``heap_lens.*`` settings.
 
-    With ``detect`` and ``heaplens.glibcVersion`` ``auto`` the version is
+    With ``detect`` and ``heap_lens.glibcVersion`` ``auto`` the version is
     searched for in the view with ``detector`` (default
     :func:`detect_glibc_version`).
     """
     ptrsize = view_pointer_size(bv)
     endian = view_endianness(bv)
     notes: List[str] = []
-    text = setting("heaplens.glibcVersion", "str", "auto", bv, settings).strip()
+    text = setting("heap_lens.glibcVersion", "str", "auto", bv, settings).strip()
     version = DEFAULT_GLIBC
     trust = False
     source = (f"default {format_glibc_version(DEFAULT_GLIBC)}: no version string was found in the view; set "
-              f"heaplens.glibcVersion to fix it")
+              f"heap_lens.glibcVersion to fix it")
     if text and text.lower() != "auto":
         try:
             version = parse_glibc_version(text)
             trust, source = True, SETTING_VERSION_SOURCE
         except ParseError as exc:
-            message = (f"heaplens.glibcVersion {text!r} is not a glibc version ({exc}); the version was detected "
+            message = (f"heap_lens.glibcVersion {text!r} is not a glibc version ({exc}); the version was detected "
                        f"instead")
             binaryninja.log_warn(f"Heap Lens: {message}")
             notes.append(message)
@@ -299,33 +470,33 @@ def options_from_settings(
         if found is not None:
             version, where = found
             trust, source = True, where
-    mode = setting("heaplens.safeLinking", "str", "auto", bv, settings).strip().lower()
+    mode = setting("heap_lens.safeLinking", "str", "auto", bv, settings).strip().lower()
     safe_linking = {"on": True, "off": False}.get(mode)
-    alignment = setting("heaplens.mallocAlignment", "int", 0, bv, settings)
-    alignment_source = "setting heaplens.mallocAlignment"
+    alignment = setting("heap_lens.mallocAlignment", "int", 0, bv, settings)
+    alignment_source = "setting heap_lens.mallocAlignment"
     if alignment:
         try:
             HeapParams(ptrsize=ptrsize, malloc_alignment=alignment)
         except ParseError as exc:
-            message = f"heaplens.mallocAlignment {alignment} is invalid ({exc}); the architecture default is used"
+            message = f"heap_lens.mallocAlignment {alignment} is invalid ({exc}); the architecture default is used"
             binaryninja.log_warn(f"Heap Lens: {message}")
             notes.append(message)
             alignment = 0
     if not alignment:
         alignment, alignment_source = _default_alignment(bv, ptrsize, version)
-    max_chunks = _clamp(setting("heaplens.maxChunks", "int", 100_000, bv, settings), 1, MAX_CHUNKS_LIMIT)
-    max_chain = _clamp(setting("heaplens.maxChainLength", "int", 100_000, bv, settings), 1, MAX_CHAIN_LIMIT)
-    tcache_bins = setting("heaplens.tcacheBins", "int", 0, bv, settings)
-    tcache_count = setting("heaplens.tcacheCount", "int", 0, bv, settings)
-    page_size = setting("heaplens.pageSize", "int", DEFAULT_PAGE_SIZE, bv, settings)
+    max_chunks = _clamp(setting("heap_lens.maxChunks", "int", 100_000, bv, settings), 1, MAX_CHUNKS_LIMIT)
+    max_chain = _clamp(setting("heap_lens.maxChainLength", "int", 100_000, bv, settings), 1, MAX_CHAIN_LIMIT)
+    tcache_bins = setting("heap_lens.tcacheBins", "int", 0, bv, settings)
+    tcache_count = setting("heap_lens.tcacheCount", "int", 0, bv, settings)
+    page_size = setting("heap_lens.pageSize", "int", DEFAULT_PAGE_SIZE, bv, settings)
     try:
         page_size = check_page_size(page_size)
     except ParseError as exc:
-        notes.append(f"heaplens.pageSize {page_size} is invalid ({exc}); 4096 is used")
+        notes.append(f"heap_lens.pageSize {page_size} is invalid ({exc}); 4096 is used")
         page_size = DEFAULT_PAGE_SIZE
-    heap_max = setting("heaplens.heapMaxSize", "int", 0, bv, settings)
+    heap_max = setting("heap_lens.heapMaxSize", "int", 0, bv, settings)
     if heap_max and (heap_max < (1 << 16) or heap_max & (heap_max - 1)):
-        notes.append(f"heaplens.heapMaxSize {heap_max:#x} is not a power of two of at least 64 KiB; the default is "
+        notes.append(f"heap_lens.heapMaxSize {heap_max:#x} is not a power of two of at least 64 KiB; the default is "
                      f"used")
         heap_max = 0
     return AnalysisOptions(
@@ -427,13 +598,13 @@ def find_main_arena(bv: Any) -> Optional[int]:
 
 
 def find_mp(bv: Any) -> Optional[int]:
-    """``mp_`` (``struct malloc_par``): the ``heaplens.mpAddress`` setting, else the symbol."""
-    text = setting("heaplens.mpAddress", "str", "", bv)
+    """``mp_`` (``struct malloc_par``): the ``heap_lens.mpAddress`` setting, else the symbol."""
+    text = setting("heap_lens.mpAddress", "str", "", bv)
     if text.strip():
         value = parse_address_text(text)
         if value is not None:
             return value
-        binaryninja.log_warn(f"Heap Lens: ignoring invalid heaplens.mpAddress {text!r}")
+        binaryninja.log_warn(f"Heap Lens: ignoring invalid heap_lens.mpAddress {text!r}")
     return _symbol(bv, MP_SYMBOLS)
 
 
@@ -455,13 +626,13 @@ def parse_address_text(text: str) -> Optional[int]:
 
 
 def arena_setting(bv: Any) -> Optional[int]:
-    """The ``heaplens.arenaAddress`` setting, when it holds a valid address."""
-    text = setting("heaplens.arenaAddress", "str", "", bv)
+    """The ``heap_lens.arenaAddress`` setting, when it holds a valid address."""
+    text = setting("heap_lens.arenaAddress", "str", "", bv)
     if text.strip():
         value = parse_address_text(text)
         if value is not None:
             return value
-        binaryninja.log_warn(f"Heap Lens: ignoring invalid heaplens.arenaAddress {text!r}")
+        binaryninja.log_warn(f"Heap Lens: ignoring invalid heap_lens.arenaAddress {text!r}")
     return None
 
 
@@ -470,7 +641,7 @@ ARENA_PROMPT = ("main_arena was not found in this view. Enter the address of the
 
 
 def resolve_arena_address(bv: Any, *, prompt: bool = True, prompt_text: str = ARENA_PROMPT) -> Optional[int]:
-    """Arena to analyse: the ``heaplens.arenaAddress`` setting, the ``main_arena`` symbol, or a prompt."""
+    """Arena to analyse: the ``heap_lens.arenaAddress`` setting, the ``main_arena`` symbol, or a prompt."""
     value = arena_setting(bv)
     if value is not None:
         return value
@@ -537,7 +708,8 @@ def find_arena_for_heap(bv: Any, heap_start: int, options: Optional[AnalysisOpti
         pattern = top.to_bytes(params.ptrsize, params.endian)
         ticker.report(f"looking for the arena: searching the view for the top chunk pointer {top:#x}")
         hits = []
-        for count, hit in enumerate(_hits(bv, pattern, limit=MAX_TOP_HITS), 1):
+        # copies of the pointer inside the heap itself (stale or sprayed) must not use up the hit limit
+        for count, hit in enumerate(_hits(bv, pattern, limit=MAX_TOP_HITS, skip=bounds), 1):
             ticker.report(f"looking for the arena: {count} place(s) hold {top:#x}")
             if bounds is None or not bounds[0] <= hit < bounds[1]:
                 hits.append(hit)
@@ -562,12 +734,18 @@ def _plain_int(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _tcache_key_hint(bv: Any) -> Optional[int]:
-    for stored in (load_report(bv), load_inspection(bv)):
-        value = _plain_int(stored.get("tcache_key")) if stored is not None else None
-        if value is not None:
-            return value
-    return None
+_NOT_LOADED: Any = object()
+"""Marks a ``stored`` argument that was not passed: the stored report is then loaded from the view."""
+
+
+def _tcache_key_hint(bv: Any, stored: Any = _NOT_LOADED) -> Optional[int]:
+    """The ``tcache_key`` of the stored report (``stored``, when already loaded), else of the inspection."""
+    report = load_report(bv) if stored is _NOT_LOADED else stored
+    value = _plain_int(report.get("tcache_key")) if isinstance(report, dict) else None
+    if value is not None:
+        return value
+    inspection = load_inspection(bv)  # read only when the report has no key
+    return _plain_int(inspection.get("tcache_key")) if inspection is not None else None
 
 
 @dataclass(frozen=True)
@@ -584,14 +762,21 @@ class StoredLayout:
     requested: Optional[Tuple[Tuple[int, int], str]] = None
 
 
-def stored_layout(bv: Any, ptrsize: int, endian: str) -> Optional[StoredLayout]:
+def _current_source(source: Any) -> Any:
+    """A stored version source, with release 1.0.0's name of the glibc version setting brought up to date."""
+    return SETTING_VERSION_SOURCE if source == LEGACY_SETTING_VERSION_SOURCE else source
+
+
+def stored_layout(bv: Any, ptrsize: int, endian: str, stored: Any = _NOT_LOADED) -> Optional[StoredLayout]:
     """glibc version, ``MALLOC_ALIGNMENT``, safe-linking mode and tcache bins of the stored report.
 
     For an all-arenas report the first (main) arena's values are used.
     ``None`` when no report is stored, when it describes another pointer
     size or byte order, or when its values are missing or invalid.
+    ``stored`` is the report when the caller already loaded it.
     """
-    stored = load_report(bv)
+    if stored is _NOT_LOADED:
+        stored = load_report(bv)
     entry: Any = stored
     if stored is not None and stored.get("kind") == "arenas":
         arenas = stored.get("arenas")
@@ -610,9 +795,9 @@ def stored_layout(bv: Any, ptrsize: int, endian: str) -> Optional[StoredLayout]:
         return None
     safe = entry.get("safe_linking")
     bins = _plain_int(entry.get("tcache_bins"))
-    source = entry.get("glibc_source")
+    source = _current_source(entry.get("glibc_source"))
     requested: Optional[Tuple[Tuple[int, int], str]] = None
-    asked, asked_source = entry.get("requested_glibc"), entry.get("requested_glibc_source")
+    asked, asked_source = entry.get("requested_glibc"), _current_source(entry.get("requested_glibc_source"))
     if isinstance(asked, str) and isinstance(asked_source, str):
         try:
             requested = parse_glibc_version(asked), asked_source
@@ -629,7 +814,7 @@ def stored_layout(bv: Any, ptrsize: int, endian: str) -> Optional[StoredLayout]:
 
 
 def setting_changed_since(opts: AnalysisOptions, layout: StoredLayout) -> bool:
-    """True when ``heaplens.glibcVersion`` names a version the stored analysis was not started with.
+    """True when ``heap_lens.glibcVersion`` names a version the stored analysis was not started with.
 
     That is an explicit setting made or changed after the last analysis; the
     analysis' own corrections of a version it was given are kept otherwise.
@@ -643,17 +828,18 @@ def setting_changed_since(opts: AnalysisOptions, layout: StoredLayout) -> bool:
     return not (source == SETTING_VERSION_SOURCE and version == opts.glibc_version)
 
 
-def chunk_view_options(bv: Any, settings: Any = None) -> Tuple[AnalysisOptions, str]:
+def chunk_view_options(bv: Any, settings: Any = None, *, stored: Any = _NOT_LOADED) -> Tuple[AnalysisOptions, str]:
     """Options for the chunk view and a description of where its layout came from.
 
     The layout of the last stored analysis (its detected or corrected glibc
     version, ``MALLOC_ALIGNMENT``, safe-linking mode and tcache bin count) is
-    reused, unless ``heaplens.glibcVersion`` was set to another version
-    after that analysis.  Without one, the ``heaplens.glibcVersion`` setting
+    reused, unless ``heap_lens.glibcVersion`` was set to another version
+    after that analysis.  Without one, the ``heap_lens.glibcVersion`` setting
     or the version string in the view (searched once per session) decides.
+    ``stored`` is the stored report when the caller already loaded it.
     """
     opts = options_from_settings(bv, settings, detect=False)
-    layout = stored_layout(bv, opts.ptrsize, opts.endian)
+    layout = stored_layout(bv, opts.ptrsize, opts.endian, load_report(bv) if stored is _NOT_LOADED else stored)
     if layout is not None and setting_changed_since(opts, layout):
         return opts, (f"glibc version: {opts.version_source} ({format_glibc_version(opts.glibc_version)}), set "
                       f"after the last analysis, which used glibc {format_glibc_version(layout.glibc_version)}; "
@@ -676,16 +862,18 @@ def inspect_chunk_at(bv: Any, addr: int, *, user_pointer: bool = False,
 
     Without ``options`` the layout comes from :func:`chunk_view_options`:
     the last stored analysis, else the setting or the view's version string.
+    The stored report is converted from the view's metadata once per call.
     """
+    stored = load_report(bv)
     if options is not None:
         opts, source = options, options.version_source
     else:
-        opts, source = chunk_view_options(bv)
+        opts, source = chunk_view_options(bv, stored=stored)
     params = opts.params
     reader = ByteReader(view_memory(bv, max_bytes=1 << 20), params.ptrsize, params.endian)
     view = inspect_chunk(reader, params, addr, user_pointer=user_pointer, safe_linking=opts.safe_linking,
-                         tcache_key=_tcache_key_hint(bv), tcache_bins=opts.tcache_bins, page_size=opts.page_size,
-                         layout_source=source)
+                         tcache_key=_tcache_key_hint(bv, stored), tcache_bins=opts.tcache_bins,
+                         page_size=opts.page_size, layout_source=source)
     return view, params
 
 
@@ -778,11 +966,141 @@ def _strip_marked(comment: str) -> List[str]:
     return [line for line in (comment or "").splitlines() if not line.startswith(COMMENT_MARKER)]
 
 
-def _stored_addresses(bv: Any, key: str) -> List[int]:
+# --- view metadata: current keys, the keys of release 1.0.0 and versioned documents ------------------
+
+
+def _migration_key(bv: Any) -> Optional[Tuple[int, str]]:
+    session = _session_key(bv)
+    return None if session is None else (session, str(getattr(bv, "view_type", "") or ""))
+
+
+def _query(bv: Any, key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` of the view metadata ``key``.
+
+    Until :func:`migrate_view_state` has looked at the view in this session,
+    a missing ``key`` is also looked up under the name release 1.0.0 used
+    (:func:`legacy_key`).  Unreadable metadata (for example from a crafted
+    database) is logged and treated as missing, never fatal.
+    """
+    names = [key]
+    marker = _migration_key(bv)
+    if marker is None or marker not in _MIGRATED:
+        names.append(legacy_key(key))
+    for name in names:
+        try:
+            return True, bv.query_metadata(name)
+        except KeyError:
+            continue
+        except Exception as exc:
+            binaryninja.log_warn(f"Heap Lens: ignoring unreadable {name} metadata: {exc!r}")
+            return False, None
+    return False, None
+
+
+def _drop(bv: Any, key: str) -> None:
     try:
-        stored = bv.query_metadata(key)
-    except KeyError:
+        bv.remove_metadata(key)  # a no-op in Binary Ninja when the key is absent
+    except Exception as exc:  # nothing to clean up is not an error
+        binaryninja.log_warn(f"Heap Lens: could not remove the {key} metadata: {exc!r}")
+
+
+def _store(bv: Any, key: str, value: Any) -> None:
+    """Store ``value`` under ``key`` and drop what release 1.0.0 kept under the old name."""
+    bv.store_metadata(key, value)
+    _drop(bv, legacy_key(key))
+
+
+def _remove(bv: Any, key: str) -> None:
+    """Remove ``key`` and its release 1.0.0 name."""
+    _drop(bv, key)
+    _drop(bv, legacy_key(key))
+
+
+def _state_body(key: str, stored: Any, field_name: str) -> Any:
+    """The payload of a versioned document ``{"version": n, field_name: ...}``; older plain values pass through.
+
+    A document written by a newer Heap Lens (a higher ``version``) or one
+    without a usable version is ignored (``None``), with a warning for the
+    newer one.
+    """
+    if not isinstance(stored, dict) or "version" not in stored:
+        return stored
+    version = _plain_int(stored.get("version"))
+    if version is None or version < 1:
+        return None
+    if version > STATE_VERSION:
+        binaryninja.log_warn(f"Heap Lens: the {key} metadata was written by a newer Heap Lens (version {version}); "
+                             f"update Heap Lens to read it")
+        return None
+    return stored.get(field_name)
+
+
+def _address_state(addresses: Any) -> Dict[str, Any]:
+    return {"version": STATE_VERSION, "addresses": sorted(addresses)}
+
+
+def _upgraded(key: str, value: Any) -> Any:
+    """A value release 1.0.0 stored under ``legacy_key(key)``, in the current document shape."""
+    if key in ADDRESS_KEYS and isinstance(value, list):
+        return {"version": STATE_VERSION, "addresses": value}
+    if key == METADATA_TYPEDEFS and isinstance(value, dict) and "version" not in value:
+        return {"version": STATE_VERSION, "types": value}
+    return value
+
+
+def migrate_view_state(bv: Any) -> List[str]:
+    """Move what release 1.0.0 stored in the view under ``heaplens.*`` to the ``heap_lens.*`` keys.
+
+    Looks at each view once per session.  A value stored under an old key is
+    copied (address lists and the type record become versioned documents)
+    only when the current key is absent, and the old key is then removed, so
+    an upgrade keeps the stored report, the last inspection and the
+    bookkeeping that Clear Annotations needs.  Old values that cannot be read
+    are logged and left alone.  Returns the keys written.
+    """
+    marker = _migration_key(bv)
+    if marker is not None and marker in _MIGRATED:
         return []
+    moved: List[str] = []
+    for key in METADATA_KEYS:
+        old = legacy_key(key)
+        try:
+            value = bv.query_metadata(old)
+        except KeyError:
+            continue
+        except Exception as exc:
+            binaryninja.log_warn(f"Heap Lens: could not read the {old} metadata of an older Heap Lens: {exc!r}")
+            continue
+        try:
+            bv.query_metadata(key)
+        except KeyError:
+            pass
+        except Exception:  # something unreadable is stored under the current key: leave both alone
+            continue
+        else:
+            continue  # the current key wins
+        try:
+            bv.store_metadata(key, _upgraded(key, value))
+        except Exception as exc:
+            binaryninja.log_warn(f"Heap Lens: could not move the {old} metadata to {key}: {exc!r}")
+            continue
+        _drop(bv, old)
+        moved.append(key)
+    if marker is not None:
+        _MIGRATED[marker] = True
+        while len(_MIGRATED) > MIGRATION_CACHE_LIMIT:
+            _MIGRATED.pop(next(iter(_MIGRATED)))
+    if moved:
+        binaryninja.log_info(f"Heap Lens: kept {len(moved)} item(s) of view metadata stored by an older version "
+                             f"({', '.join(moved)})")
+    return moved
+
+
+def _stored_addresses(bv: Any, key: str) -> List[int]:
+    found, stored = _query(bv, key)
+    if not found:
+        return []
+    stored = _state_body(key, stored, "addresses")
     if not isinstance(stored, list):
         return []
     return [value for value in stored if isinstance(value, int) and not isinstance(value, bool) and value >= 0]
@@ -847,7 +1165,9 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
     earlier run are replaced, and removed at addresses the new result no
     longer describes.  With ``keep_previous`` (used for results that walked
     no heap, see :func:`is_partial`) nothing earlier is removed: the new lines
-    and issue texts are added next to the ones already there.
+    and issue texts are added next to the ones already there.  Issue tags
+    share the ``max_comments`` budget: they go to the annotated addresses
+    with issues, which come first in it.
     """
     limit = max(0, int(max_comments))
     if isinstance(result, ArenaSet):
@@ -855,7 +1175,7 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
     else:
         items = annotations_for(result, max_items=limit)
     wanted = {addr for addr, _ in items}
-    issue_lines = _issue_lines(result) if tags else {}
+    issue_lines = {addr: lines for addr, lines in _issue_lines(result).items() if addr in wanted} if tags else {}
     previous = set(_annotated_addresses(bv))
     previous_tags = set(_stored_addresses(bv, METADATA_TAGGED))
     stale = [] if keep_previous else sorted(previous - wanted)
@@ -895,14 +1215,14 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
                 binaryninja.log_warn(f"Heap Lens: could not add issue tags: {exc}")
     annotated = wanted | previous if keep_previous else wanted
     if annotated:
-        bv.store_metadata(METADATA_ANNOTATED, sorted(annotated))
+        _store(bv, METADATA_ANNOTATED, _address_state(annotated))
     else:
-        bv.remove_metadata(METADATA_ANNOTATED)
+        _remove(bv, METADATA_ANNOTATED)
     tag_addrs = (set(issue_lines) if tagged else set()) | (previous_tags if keep_previous else set())
     if tag_addrs:
-        bv.store_metadata(METADATA_TAGGED, sorted(tag_addrs))
+        _store(bv, METADATA_TAGGED, _address_state(tag_addrs))
     else:
-        bv.remove_metadata(METADATA_TAGGED)
+        _remove(bv, METADATA_TAGGED)
     return AnnotateResult(len(items), removed, tagged)
 
 
@@ -922,17 +1242,33 @@ def _typed_targets(result: Result) -> List[Tuple[int, str]]:
     return sorted(set(targets))
 
 
+def _recorded_types(bv: Any) -> Dict[str, str]:
+    """``{type name: C source}`` of the structure types Heap Lens itself defined in this view."""
+    found, stored = _query(bv, METADATA_TYPEDEFS)
+    if not found:
+        return {}
+    stored = _state_body(METADATA_TYPEDEFS, stored, "types")
+    if not isinstance(stored, dict):
+        return {}
+    return {name: text for name, text in stored.items() if isinstance(name, str) and isinstance(text, str)}
+
+
 def apply_types(bv: Any, result: Result) -> int:
     """Define the glibc structure types and apply them at the arena, tcache, heap_info and mp_.
 
     Types the view already has under these names (for example from libc's
-    debug information) are used as they are.  Returns the number of data
-    variables defined; failures are logged and leave the view unchanged.
+    debug information) are used as they are.  Types Heap Lens defined itself
+    are recorded (:data:`METADATA_TYPEDEFS`) and redefined when the layout
+    changed since, for example after the glibc version was corrected.
+    Returns the number of data variables defined; failures are logged and
+    leave the view unchanged.
     """
     first = result.reports[0] if isinstance(result, ArenaSet) else result
     tcache = first.tcache
-    source = c_declarations(first.params, tcache_bins=tcache.nbins if tcache is not None else None,
-                            counts_size=tcache.counts_size if tcache is not None else None)
+    options: Dict[str, Any] = {"tcache_bins": tcache.nbins if tcache is not None else None,
+                               "counts_size": tcache.counts_size if tcache is not None else None,
+                               "slots": tcache.slots if tcache is not None else None}
+    source = c_declarations(first.params, **options)
     targets = _typed_targets(result)
     if not targets:
         return 0
@@ -943,10 +1279,17 @@ def apply_types(bv: Any, result: Result) -> int:
         return 0
     defined = 0
     typed: List[int] = []
+    recorded = _recorded_types(bv)
+    changed = False
     with _undo_group(bv):
         for name, type_obj in dict(getattr(parsed, "types", {}) or {}).items():
-            if bv.get_type_by_name(name) is None:
-                bv.define_user_type(name, type_obj)
+            key = str(name)
+            text = c_declarations(first.params, names=(key,), **options) if key in STRUCT_NAMES else source
+            if bv.get_type_by_name(name) is None or (key in recorded and recorded[key] != text):
+                bv.define_user_type(name, type_obj)  # new, or one of ours from another layout
+                recorded[key] = text
+                changed = True
+            # else: a user or debug-information type (left alone), or ours and still current
         for addr, struct in targets:
             try:
                 bv.define_user_data_var(addr, f"struct {struct}")
@@ -955,8 +1298,10 @@ def apply_types(bv: Any, result: Result) -> int:
                 continue
             typed.append(addr)
             defined += 1
+    if changed:
+        _store(bv, METADATA_TYPEDEFS, {"version": STATE_VERSION, "types": recorded})
     if typed:
-        bv.store_metadata(METADATA_TYPED, sorted(set(_stored_addresses(bv, METADATA_TYPED)) | set(typed)))
+        _store(bv, METADATA_TYPED, _address_state(set(_stored_addresses(bv, METADATA_TYPED)) | set(typed)))
     return defined
 
 
@@ -965,14 +1310,17 @@ class ClearResult:
     comments: int
     tags: int
     types: int
+    type_names: int = 0
+    """Structure types Heap Lens had defined and removed again."""
 
 
 def clear_annotations(bv: Any) -> ClearResult:
-    """Remove every Heap Lens comment line, issue tag and applied structure (one undo action)."""
-    comments = tags = types = 0
+    """Remove every Heap Lens comment line, issue tag, applied structure and defined type (one undo action)."""
+    comments = tags = types = type_names = 0
     addresses = _annotated_addresses(bv)
     tagged = _stored_addresses(bv, METADATA_TAGGED)
     typed = _stored_addresses(bv, METADATA_TYPED)
+    recorded = _recorded_types(bv)
     with _undo_group(bv):
         for addr in addresses:
             current = bv.get_comment_at(addr) or ""
@@ -990,9 +1338,17 @@ def clear_annotations(bv: Any) -> ClearResult:
             if var is not None and any(name.startswith(f"struct {struct}") for struct in STRUCT_NAMES):
                 bv.undefine_user_data_var(addr)
                 types += 1
-    for key in (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED):
-        bv.remove_metadata(key)  # a no-op in Binary Ninja when the key is absent
-    return ClearResult(comments, tags, types)
+        undefine = getattr(bv, "undefine_user_type", None)
+        for type_name in sorted(recorded) if callable(undefine) else ():
+            try:
+                undefine(type_name)
+            except Exception as exc:  # keep going: the other types and the metadata are still cleaned up
+                binaryninja.log_warn(f"Heap Lens: could not remove the type {type_name}: {exc}")
+                continue
+            type_names += 1
+    for key in (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED, METADATA_TYPEDEFS):
+        _remove(bv, key)
+    return ClearResult(comments, tags, types, type_names)
 
 
 def result_to_dict(result: Result, *, max_items: int = 20_000) -> Dict[str, object]:
@@ -1029,25 +1385,36 @@ def store_report(bv: Any, result: Result) -> bool:
     """Save :func:`~.core.report.report_to_dict` (or the arena-set dictionary) as view metadata.
 
     A result that walked no heap (:func:`is_partial`) does not replace a
-    stored heap-wide report: it is saved as ``heaplens.inspection`` next to
+    stored heap-wide report: it is saved as ``heap_lens.inspection`` next to
     it, and ``True`` is returned.  Any other result replaces the report and
     drops an earlier inspection (``False``).
     """
     data = result_to_dict(result)
     if is_partial(result) and has_heap_wide_report(bv):
-        bv.store_metadata(METADATA_INSPECTION, data)
+        _store(bv, METADATA_INSPECTION, data)
         return True
-    bv.store_metadata(METADATA_REPORT, data)
-    bv.remove_metadata(METADATA_INSPECTION)  # a no-op in Binary Ninja when the key is absent
+    _store(bv, METADATA_REPORT, data)
+    _remove(bv, METADATA_INSPECTION)
     return False
 
 
 def _load(bv: Any, key: str) -> Optional[Dict[str, Any]]:
-    try:
-        stored = bv.query_metadata(key)
-    except KeyError:
+    """A stored report dictionary, or ``None`` when it is missing, unreadable or in another format.
+
+    Reports without a ``format`` key (hand-made, or written before the key
+    existed) are accepted; so is a report release 1.0.0 stored under its
+    old key (see :func:`_query`).
+    """
+    found, stored = _query(bv, key)
+    if not found or not isinstance(stored, dict):
         return None
-    return stored if isinstance(stored, dict) else None
+    fmt = stored.get("format")
+    if fmt is not None and fmt != REPORT_FORMAT:
+        if isinstance(fmt, int) and not isinstance(fmt, bool) and fmt > REPORT_FORMAT:
+            binaryninja.log_warn(f"Heap Lens: the {key} metadata was written by a newer Heap Lens (format {fmt}); "
+                                 f"update Heap Lens to read it")
+        return None
+    return stored
 
 
 def load_report(bv: Any) -> Optional[Dict[str, Any]]:
@@ -1060,11 +1427,22 @@ def load_inspection(bv: Any) -> Optional[Dict[str, Any]]:
     return _load(bv, METADATA_INSPECTION)
 
 
-def write_json(path: str, data: object) -> None:
-    """Write ``data`` as JSON to ``path`` (UTF-8)."""
+def write_json(path: str, data: object, *, cancelled: Optional[Callable[[], bool]] = None) -> None:
+    """Write ``data`` as JSON to ``path`` (UTF-8).
+
+    The text is built in memory first, asking ``cancelled`` every few
+    thousand pieces (a true answer raises
+    :class:`~.core.errors.AnalysisCancelled`); the file is opened only when
+    the text is complete, so a cancelled export leaves no file behind.
+    """
+    pieces: List[str] = []
+    for count, piece in enumerate(json.JSONEncoder(indent=1, sort_keys=True).iterencode(data), 1):
+        pieces.append(piece)
+        if cancelled is not None and count % 4096 == 0 and cancelled():
+            raise AnalysisCancelled("cancelled while building the JSON text")
+    text = "".join(pieces) + "\n"
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=1, sort_keys=True)
-        handle.write("\n")
+        handle.write(text)
 
 
 def show_report(bv: Any, title: str, markdown: str, plaintext: str = "") -> None:

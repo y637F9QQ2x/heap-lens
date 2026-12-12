@@ -1,4 +1,4 @@
-"""Random corruption of thread heaps, real heaps and paged memory: the analysis must never raise."""
+"""Random corruption of thread heaps, whole-process scenes and paged memory: the analysis must never raise."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from heap_lens.core.params import HeapParams
 from heap_lens.core.report import format_arena_set, format_report, report_to_dict
 
 from synthetic_heap import thread_heaps
-from test_real_heaps import PATHS, load, options_of
+from test_scene_heaps import SCENES, load, options_of
 
 PARAMS = [HeapParams(), HeapParams(glibc_version=(2, 43)), HeapParams(ptrsize=4, malloc_alignment=16),
           HeapParams(glibc_version=(2, 27), endian="big")]
@@ -63,10 +63,9 @@ def test_mutated_thread_heaps_never_raise(seed):
             pass
 
 
-@pytest.mark.parametrize("seed", range(len(PATHS)))
-def test_mutated_real_heaps_never_raise(seed):
-    path = PATHS[seed]
-    fixture, regions = load(path)
+@pytest.mark.parametrize("seed", range(len(SCENES)))
+def test_mutated_scenes_never_raise(seed):
+    fixture, regions = load(SCENES[seed])
     rng = random.Random(1000 + seed)
     for round_ in range(3):
         mutated = mutate(regions, rng, 5 + 20 * round_)

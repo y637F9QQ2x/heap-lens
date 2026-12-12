@@ -8,9 +8,9 @@ from heap_lens.core.version import version_from_banner, version_from_path
 
 
 @pytest.mark.parametrize("text, expected", [
-    (b"GNU C Library (Ubuntu GLIBC 2.35-0ubuntu3.18) stable release version 2.35.\n", (2, 35)),
+    (b"GNU C Library (Example GLIBC 2.35-0example3.18) stable release version 2.35.\n", (2, 35)),
     (b"xx GNU C Library (GNU libc) release release version 2.43.9000.\n", (2, 43)),
-    (b"GNU C Library (Debian GLIBC 2.31-13+deb11u5) stable release version 2.31.", (2, 31)),
+    (b"GNU C Library (Example GLIBC 2.31-13+example11u5) stable release version 2.31.", (2, 31)),
     (b"GNU C Library stable", None),
     (b"GNU C Library\n release version 2.35", None),  # not on one line
     (b"GNU C Library release version 3.1", None),  # not a 2.x layout

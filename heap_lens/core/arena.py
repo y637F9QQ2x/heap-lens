@@ -1,22 +1,24 @@
 """``struct malloc_state`` (an arena such as ``main_arena``).
 
-The layout follows glibc ``malloc/malloc.c``::
+The field order is the one documented by glibc's public ``malloc/malloc.c``;
+in this module's words:
 
-    struct malloc_state {
-      __libc_lock_define (, mutex);           /* int */
-      int flags;
-      int have_fastchunks;                    /* glibc 2.27 to 2.42 */
-      mfastbinptr fastbinsY[NFASTBINS];       /* removed in glibc 2.43 */
-      mchunkptr top;
-      mchunkptr last_remainder;
-      mchunkptr bins[NBINS * 2 - 2];
-      unsigned int binmap[BINMAPSIZE];
-      struct malloc_state *next;
-      struct malloc_state *next_free;
-      INTERNAL_SIZE_T attached_threads;       /* glibc 2.23+ */
-      INTERNAL_SIZE_T system_mem;
-      INTERNAL_SIZE_T max_system_mem;
-    };
+======================  ==========================================  ===============
+field                   contents                                    glibc versions
+======================  ==========================================  ===============
+``mutex``               the arena lock (a 4-byte int)               all
+``flags``               ``NONCONTIGUOUS_BIT``, ``FASTCHUNKS_BIT``   all
+``have_fastchunks``     4-byte flag: a fastbin may hold chunks      2.27 to 2.42
+``fastbinsY``           ``NFASTBINS`` fastbin heads                 before 2.43
+``top``                 the top chunk                               all
+``last_remainder``      the last split remainder                    all
+``bins``                ``fd``/``bk`` of bins 1..127 (254 pointers)  all
+``binmap``              four 32-bit words, one bit per bin          all
+``next``, ``next_free`` the arena ring and the free-arena list      all
+``attached_threads``    threads using the arena (``SIZE_SZ``)       2.23+
+``system_mem``          bytes obtained from the system              all
+``max_system_mem``      the largest ``system_mem`` so far           all
+======================  ==========================================  ===============
 
 Offsets are computed with C alignment rules for 32- and 64-bit targets.
 ``NFASTBINS`` depends on ``MALLOC_ALIGNMENT`` (10 normally, 11 on i386 with

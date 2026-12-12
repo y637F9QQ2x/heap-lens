@@ -55,6 +55,20 @@ def test_problems_flag_implausible_values():
         assert text in problems
 
 
+def test_a_malloc_par_read_with_another_versions_layout_is_implausible():
+    """tcache_bins is never 0 in a live mp_; a 2.31 mp_ read with the 2.35 layout finds 0 there."""
+    old, new = HeapParams(glibc_version=(2, 31)), HeapParams(glibc_version=(2, 35))
+    values = {"trim_threshold": 0x20000, "top_pad": 0x20000, "mmap_threshold": 0x20000, "arena_test": 8,
+              "n_mmaps_max": 0x10000, "sbrk_base": 0x555555559000, "tcache_bins": 64, "tcache_max_bytes": 0x408,
+              "tcache_count": 7}
+    blob = encode_malloc_par(values, old) + bytes(0x40)
+    assert read_malloc_par(ByteReader(Memory.from_bytes(blob, 0)), old, 0).problems(old) == []
+    misread = read_malloc_par(ByteReader(Memory.from_bytes(blob, 0)), new, 0)
+    assert misread.tcache_bins == 0 and "tcache_bins 0 is outside 1..64" in misread.problems(new)
+    blob = encode_malloc_par({"tcache_bins": 1, "tcache_count": 0}, new)  # glibc.malloc.tcache_max=0, count=0
+    assert read_malloc_par(ByteReader(Memory.from_bytes(blob, 0)), new, 0).problems(new) == []
+
+
 def test_pre_tcache_versions_have_no_tcache_fields():
     params = HeapParams(glibc_version=(2, 23))
     mp = read_malloc_par(ByteReader(Memory.from_bytes(encode_malloc_par({}, params), 0)), params, 0)

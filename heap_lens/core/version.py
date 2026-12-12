@@ -1,10 +1,8 @@
 """Finding the glibc version in raw bytes.
 
-libc's read-only data carries a banner such as::
-
-    GNU C Library (Ubuntu GLIBC 2.35-0ubuntu3.18) stable release version 2.35.
-
-and before glibc 2.34 the library file was called ``libc-2.NN.so``, a name
+libc's read-only data carries a banner line that starts with ``GNU C
+Library``, names the distribution's build in parentheses and ends with
+``release version 2.NN.``, and before glibc 2.34 the library file was called ``libc-2.NN.so``, a name
 that often appears in core dumps and process listings.  The functions here
 only look at bytes; the Binary Ninja adapter finds candidate locations.
 """

@@ -1,21 +1,17 @@
 """``struct malloc_par`` (the global ``mp_``): tunables, statistics and ``sbrk_base``.
 
-The layout changes between glibc versions (checked against ``malloc/malloc.c``
-of 2.23 to 2.44)::
+The fields change between glibc versions (compared with the public
+``malloc/malloc.c`` of 2.23 to 2.44).  In order, as this module lays them
+out (``SIZE_SZ`` is the pointer size, ``int`` four bytes):
 
-    unsigned long trim_threshold;
-    INTERNAL_SIZE_T top_pad, mmap_threshold, arena_test, arena_max;
-    enum thp_mode;                                   /* 2.43+ */
-    INTERNAL_SIZE_T thp_pagesize, hp_pagesize;       /* 2.35+ */
-    int hp_flags;                                    /* 2.35+ */
-    int n_mmaps, n_mmaps_max, max_n_mmaps, no_dyn_threshold;
-    INTERNAL_SIZE_T mmapped_mem, max_mmapped_mem;
-    INTERNAL_SIZE_T max_total_mem;                   /* before 2.24 */
-    char *sbrk_base;
-    size_t tcache_bins;          /* tcache_small_bins from 2.42; 2.26+ */
-    size_t tcache_max_bytes;     /* 2.26+ */
-    size_t tcache_count;         /* 2.26+ */
-    size_t tcache_unsorted_limit;                    /* 2.26 to 2.43 */
+* ``trim_threshold``, ``top_pad``, ``mmap_threshold``, ``arena_test``, ``arena_max`` (``SIZE_SZ`` each);
+* ``thp_mode`` (an ``int``-sized enum, 2.43+);
+* ``thp_pagesize`` and ``hp_pagesize`` (``SIZE_SZ``) and ``hp_flags`` (``int``), 2.35+;
+* ``n_mmaps``, ``n_mmaps_max``, ``max_n_mmaps``, ``no_dyn_threshold`` (``int`` each);
+* ``mmapped_mem``, ``max_mmapped_mem`` and, before 2.24, ``max_total_mem`` (``SIZE_SZ``);
+* ``sbrk_base`` (a pointer);
+* 2.26+: ``tcache_bins`` (called ``tcache_small_bins`` from 2.42), ``tcache_max_bytes``,
+  ``tcache_count`` and, up to 2.43, ``tcache_unsorted_limit`` (``SIZE_SZ`` each).
 
 ``sbrk_base`` is where the main arena's heap starts, ``tcache_count`` the
 largest number of entries a tcache bin holds.
@@ -105,8 +101,10 @@ class MallocPar:
         if count is not None and count > TCACHE_COUNT_LIMIT:
             out.append(f"tcache_count {count:#x} is above the limit {TCACHE_COUNT_LIMIT}")
         bins = self.tcache_bins
-        if bins is not None and bins > params.tcache_nbins:
-            out.append(f"tcache_bins {bins} is above {params.tcache_nbins}")
+        # glibc starts tcache_bins at TCACHE_MAX_BINS and the tcache_max tunable never sets it below 1, so 0
+        # (or more bins than the struct has) means these bytes were read with another version's layout
+        if bins is not None and not 1 <= bins <= params.tcache_nbins:
+            out.append(f"tcache_bins {bins} is outside 1..{params.tcache_nbins}")
         if self.values["n_mmaps"] > self.values["max_n_mmaps"]:
             out.append(f"n_mmaps {self.values['n_mmaps']} is above max_n_mmaps {self.values['max_n_mmaps']}")
         if self.values["mmapped_mem"] > self.values["max_mmapped_mem"]:

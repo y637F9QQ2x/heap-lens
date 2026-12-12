@@ -25,6 +25,10 @@ STRUCT_NAMES = ("malloc_chunk", "malloc_state", "tcache_entry", "tcache_perthrea
 
 Field = Tuple[int, str, str, int]  # offset, C type, name, array length (0: scalar)
 
+# malloc_par fields declared as int (or an enum) in glibc; the others are INTERNAL_SIZE_T / size_t
+# or unsigned long, so they are unsigned and pointer sized.
+_INT_FIELDS = frozenset({"thp_mode", "hp_flags", "n_mmaps", "n_mmaps_max", "max_n_mmaps", "no_dyn_threshold"})
+
 
 def _uint(width: int) -> str:
     return f"uint{8 * width}_t"
@@ -55,9 +59,14 @@ def _width(ctype: str, ptrsize: int) -> int:
     return {"uint8_t": 1, "uint16_t": 2, "uint32_t": 4, "uint64_t": 8, "int32_t": 4}[ctype]
 
 
-def struct_fields(params: HeapParams, *, tcache_bins: Optional[int] = None,
-                  counts_size: Optional[int] = None) -> Dict[str, Tuple[List[Field], int]]:
-    """``{struct name: (fields, size)}`` for ``params``."""
+def struct_fields(params: HeapParams, *, tcache_bins: Optional[int] = None, counts_size: Optional[int] = None,
+                  slots: Optional[bool] = None) -> Dict[str, Tuple[List[Field], int]]:
+    """``{struct name: (fields, size)}`` for ``params``.
+
+    ``slots`` says whether the tcache's first array is ``num_slots[]``
+    (glibc 2.42+) or ``counts[]``; ``None`` decides from the glibc version
+    unless ``tcache_bins`` overrides the bin count (a patched build).
+    """
     p = params.ptrsize
     size_t = _uint(p)
     chunk = "struct malloc_chunk*"
@@ -82,7 +91,8 @@ def struct_fields(params: HeapParams, *, tcache_bins: Optional[int] = None,
     nbins = check_int("tcache_bins", params.tcache_nbins if tcache_bins is None else tcache_bins, 1, TCACHE_BINS_LIMIT)
     width = params.tcache_counts_size if counts_size is None else check_int("counts_size", counts_size, 1, 2)
     entries = params.tcache_entries_offset(nbins, width)
-    counts_name = "num_slots" if params.tcache_uses_slots and tcache_bins is None else "counts"
+    use_slots = (params.tcache_uses_slots and tcache_bins is None) if slots is None else bool(slots)
+    counts_name = "num_slots" if use_slots else "counts"
     out["tcache_perthread_struct"] = ([(0, _uint(width), counts_name, nbins),
                                        (entries, "struct tcache_entry*", "entries", nbins)],
                                       params.tcache_struct_size(nbins, width))
@@ -93,20 +103,23 @@ def struct_fields(params: HeapParams, *, tcache_bins: Optional[int] = None,
     out["heap_info"] = (info, params.heap_info_size)
     par_fields, par_size = malloc_par_layout(params)
     par: List[Field] = []
-    for name, (offset, field_width) in par_fields.items():
-        ctype = "uint8_t*" if name == "sbrk_base" else ("int32_t" if field_width == 4 else size_t)
+    for name, (offset, _) in par_fields.items():
+        ctype = "uint8_t*" if name == "sbrk_base" else ("int32_t" if name in _INT_FIELDS else size_t)
         par.append((offset, ctype, name, 0))
     out["malloc_par"] = (par, par_size)
     return out
 
 
 def c_declarations(params: HeapParams, *, tcache_bins: Optional[int] = None, counts_size: Optional[int] = None,
-                   names: Sequence[str] = STRUCT_NAMES) -> str:
-    """C source declaring the structures in ``names`` (forward declarations first)."""
+                   names: Sequence[str] = STRUCT_NAMES, slots: Optional[bool] = None) -> str:
+    """C source declaring the structures in ``names`` (forward declarations first).
+
+    ``slots`` names the tcache's first array, see :func:`struct_fields`.
+    """
     unknown = set(names) - set(STRUCT_NAMES)
     if unknown:
         raise ParseError(f"unknown structure name(s): {sorted(unknown)}")
-    fields = struct_fields(params, tcache_bins=tcache_bins, counts_size=counts_size)
+    fields = struct_fields(params, tcache_bins=tcache_bins, counts_size=counts_size, slots=slots)
     parts = [f"struct {name};" for name in STRUCT_NAMES]
     for name in STRUCT_NAMES:
         if name in names:

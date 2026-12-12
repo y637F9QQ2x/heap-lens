@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from heap_lens.core.analysis import AnalysisOptions, analyze_arenas, analyze_heap, main_heap_start
-from heap_lens.core.arena import FASTCHUNKS_BIT, encode_malloc_state
+from heap_lens.core.arena import FASTCHUNKS_BIT, encode_malloc_state, initial_arena, layout_for
 from heap_lens.core.errors import AnalysisCancelled, ParseError
 from heap_lens.core.mallocpar import encode_malloc_par
 from heap_lens.core.memory import ByteReader, Memory, PagedMemory
@@ -118,6 +118,45 @@ def test_analyze_arenas_ring():
     assert lonely.ring == (0x1000,) and lonely.ring_status == "unreadable"
 
 
+def arenas_sharing_one_heap(copies=2):
+    """main_arena -> the thread arena -> copies of it whose top points into its heap -> main_arena."""
+    threads = thread_heaps()
+    params = threads.params
+    copies_at = [0x7FFFE0000000 + index * 0x1000 for index in range(copies)]
+    ring = [threads.arena.addr] + copies_at + [threads.main.arena.addr]
+    offset_of_next = layout_for(params).next
+    regions = []
+    for start, data in threads.regions():
+        if start <= threads.arena.addr < start + len(data):  # the thread arena's next: the first copy
+            offset = threads.arena.addr - start + offset_of_next
+            data = data[:offset] + copies_at[0].to_bytes(params.ptrsize, params.endian) + data[offset + params.ptrsize:]
+        regions.append((start, data))
+    for position, addr in enumerate(copies_at):
+        copy = replace(initial_arena(addr, params.ptrsize, glibc_version=params.glibc_version, main=False,
+                                     system_mem=threads.arena.system_mem),
+                       top=threads.arena.top, next=ring[position + 2])
+        regions.append((addr, encode_malloc_state(copy, endian=params.endian)))
+    return threads, Memory(regions)
+
+
+def test_analyze_arenas_shares_the_budgets():
+    threads, memory = arenas_sharing_one_heap()
+    params = threads.params
+    full = analyze_arenas(memory, threads.main.arena.addr, options=opts(params))
+    assert len(full.ring) == 4 and len(full.reports) == 4 and full.ring_status == "ok"
+    counts = [len(report.chunks) for report in full.reports]
+    assert counts[1] > 1 and counts[2] > 0 and counts[3] > 0  # every copy walks the same heap again
+    budget = counts[0] + counts[1] - 1
+    limited = analyze_arenas(memory, threads.main.arena.addr, options=opts(params, max_chunks=budget))
+    assert sum(len(report.chunks) for report in limited.reports) <= budget and len(limited.reports) == 2
+    assert any("(heap_lens.maxChunks / heap_lens.maxChainLength, shared by all arenas) was used up after arena 2 of 4"
+               in note for note in limited.reports[-1].notes)
+    few = analyze_arenas(memory, threads.main.arena.addr, options=opts(params, max_chain=1))
+    assert sum(len(walk.entries) for report in few.reports for walk in report.bins) <= 1
+    assert len(few.reports) < 4
+    assert any("the remaining arenas were not analysed" in note for note in few.reports[-1].notes)
+
+
 def test_analyze_arenas_corrects_the_layout_once():
     threads = thread_heaps(HeapParams(glibc_version=(2, 43)))
     result = analyze_arenas(threads.memory(), threads.main.arena.addr, options=AnalysisOptions())
@@ -131,8 +170,9 @@ def test_analyze_arenas_corrects_the_layout_once():
 def test_main_heap_start_methods():
     scenario = standard_heap()
     params = scenario.params
+    mp_values = {"sbrk_base": scenario.mapping, "tcache_bins": 64, "tcache_count": 7}
     memory = Memory([(scenario.mapping, scenario.heap.to_bytes()), (scenario.arena.addr, scenario.builder.arena_bytes()),
-                     (MP, encode_malloc_par({"sbrk_base": scenario.mapping, "tcache_count": 7}, params))])
+                     (MP, encode_malloc_par(mp_values, params))])
     reader = ByteReader(memory)
     from heap_lens.core.mallocpar import read_malloc_par
 
@@ -375,8 +415,8 @@ def test_no_arena_notes_and_fastbin_states():
 def test_setting_notes_are_reported():
     scenario = standard_heap()
     report = analyze_heap(scenario.memory(), scenario.base, arena_addr=scenario.arena.addr,
-                          options=AnalysisOptions(setting_notes=("heaplens.glibcVersion 'x' is not a version",)))
-    assert report.notes[0] == "heaplens.glibcVersion 'x' is not a version"
+                          options=AnalysisOptions(setting_notes=("heap_lens.glibcVersion 'x' is not a version",)))
+    assert report.notes[0] == "heap_lens.glibcVersion 'x' is not a version"
 
 
 def test_cancellation_from_the_progress_callback():

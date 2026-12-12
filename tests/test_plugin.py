@@ -23,9 +23,11 @@ def fresh_plugin(monkeypatch):
 def _forget_last_reports():
     plugin._LAST.clear()
     plugin._LAST_WIDE.clear()
+    plugin._RUNNING.clear()
     yield
     plugin._LAST.clear()
     plugin._LAST_WIDE.clear()
+    plugin._RUNNING.clear()
 
 
 def new_session():
@@ -66,17 +68,67 @@ def test_settings_register_cleanly(fresh_plugin):
     fresh_plugin._register_settings()
     assert bn.Settings.rejected == []
     assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
-    assert bn.Settings.groups == {"heaplens": "Heap Lens"}
+    assert bn.Settings.groups == {"heap_lens": "Heap Lens"}
     for key, properties in plugin.SETTINGS:
         assert json.loads(json.dumps(properties)) == bn.Settings.schema[key]
-    versions = bn.Settings.schema["heaplens.glibcVersion"]["enum"]
+        assert key.startswith("heap_lens.") and properties["aliases"] == ["heaplens." + key.split(".", 1)[1]]
+    versions = bn.Settings.schema["heap_lens.glibcVersion"]["enum"]
     assert versions[0] == "auto" and "2.23" in versions and "2.44" in versions
-    assert bn.Settings.schema["heaplens.glibcVersion"]["default"] == "auto"
-    assert "resource scope" in bn.Settings.schema["heaplens.glibcVersion"]["description"]
-    assert "addresses with issues first, then chunk headers" in bn.Settings.schema["heaplens.maxComments"][
+    assert bn.Settings.schema["heap_lens.glibcVersion"]["default"] == "auto"
+    assert "resource scope" in bn.Settings.schema["heap_lens.glibcVersion"]["description"]
+    assert "addresses with issues first, then chunk headers" in bn.Settings.schema["heap_lens.maxComments"][
         "description"]
-    assert bn.Settings.schema["heaplens.applyTypes"]["default"] is False
-    assert bn.Settings.schema["heaplens.tagIssues"]["default"] is True
+    assert bn.Settings.schema["heap_lens.applyTypes"]["default"] is False
+    assert bn.Settings.schema["heap_lens.tagIssues"]["default"] is True
+
+
+def test_settings_saved_by_release_1_0_0_are_carried_over(fresh_plugin):
+    user = bn.SettingsScope.SettingsUserScope
+    bn.Settings._save("heaplens.maxComments", 42, user)
+    bn.Settings._save("heaplens.annotate", False, user)
+    bn.Settings._save("heaplens.safeLinking", "sideways", user)  # not a choice the setting offers: dropped
+    bn.Settings._save("heaplens.maxChunks", 10 ** 9, user)  # clamped to the setting's range
+    bn.Settings._save("heap_lens.tagIssues", False, user)
+    bn.Settings._save("heaplens.tagIssues", True, user)  # the current key already has a value: it wins
+    fresh_plugin._register_settings()
+    settings = bn.Settings()
+    assert settings.get_integer("heap_lens.maxComments") == 42 and settings.get_bool("heap_lens.annotate") is False
+    assert settings.get_string("heap_lens.safeLinking") == "auto"
+    assert settings.get_integer("heap_lens.maxChunks") == 5_000_000
+    assert settings.get_bool("heap_lens.tagIssues") is False
+    assert any("ignored the old setting heaplens.safeLinking" in text for _, text in bn.LOG)
+    assert any("kept 3 setting(s) saved by an older version" in text for _, text in bn.LOG)
+    assert bn.Settings.values["heaplens.maxComments"] == 42  # the old entry stays for an older release
+    assert plugin.migrate_legacy_settings() == []  # nothing left to carry over
+
+
+def test_per_view_settings_and_metadata_of_release_1_0_0_are_carried_over(settings_registered):
+    scenario, bv = scenario_view(symbol=False)
+    resource = bn.SettingsScope.SettingsResourceScope
+    bn.Settings._save("heaplens.arenaAddress", hex(scenario.arena.addr), resource, bv)
+    bn.Settings._save("heaplens.glibcVersion", "2.35", bn.SettingsScope.SettingsProjectScope)
+    bv.store_metadata("heaplens.annotated", [scenario["used1"]])
+    bv.set_comment_at(scenario["used1"], "mine\n[heap-lens] from release 1.0.0")
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task.report is not None and task.report.arena_addr == scenario.arena.addr
+    assert settings_registered.get_string("heap_lens.arenaAddress", bv) == hex(scenario.arena.addr)
+    assert settings_registered.get_string("heap_lens.glibcVersion", bv) == "2.35"
+    with pytest.raises(KeyError):
+        bv.query_metadata("heaplens.annotated")
+    assert scenario["used1"] in bv.query_metadata(bn_adapter.METADATA_ANNOTATED)["addresses"]
+    assert bv.get_comment_at(scenario["used1"]).splitlines()[0] == "mine"
+    assert bv.get_comment_at(scenario["used1"]).count("[heap-lens]") == 1  # the old line was replaced
+
+
+def test_a_failed_carry_over_never_stops_a_command(settings_registered, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("settings unavailable")
+
+    monkeypatch.setattr(bn_adapter, "migrate_view_settings", broken)
+    scenario, bv = scenario_view()
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task is not None and task.report is not None
+    assert any(level == "warn" and "could not carry over the settings or metadata" in text for level, text in bn.LOG)
 
 
 def test_register_is_idempotent(fresh_plugin):
@@ -165,7 +217,7 @@ def heap_only_view(scenario=None):
 
 
 def test_analyze_without_annotations_and_without_arena(settings_registered):
-    settings_registered.set_bool("heaplens.annotate", False)
+    settings_registered.set_bool("heap_lens.annotate", False)
     scenario, bv = heap_only_view()
     task = plugin.analyze_heap_command(bv, scenario.base)  # prompt is cancelled -> no arena
     assert bn.PROMPTS and "cancel to analyse without an arena" in bn.PROMPTS[-1][1]
@@ -190,7 +242,7 @@ def test_analyze_with_the_arena_setting_or_a_prompted_arena(settings_registered)
     task = plugin.analyze_heap_command(bv, scenario.base)
     assert task.arena_addr == scenario.arena.addr and task.report.issues == ()
     assert bn.PROMPTS and "main_arena was not found" in bn.PROMPTS[-1][1]
-    settings_registered.set_string("heaplens.arenaAddress", hex(scenario.arena.addr))
+    settings_registered.set_string("heap_lens.arenaAddress", hex(scenario.arena.addr))
     task = plugin.analyze_heap_command(bv, scenario.base)
     assert len(bn.PROMPTS) == 1 and task.report.arena_source == "given"
 
@@ -237,25 +289,53 @@ def test_inspect_commands(settings_registered):
 
 def test_show_chunk_commands(settings_registered):
     scenario, bv = scenario_view()
-    text = plugin.show_chunk_command(bv, scenario["unsorted"])
+    task = plugin.show_chunk_command(bv, scenario["unsorted"])
+    assert bn.BackgroundTaskThread.started[-1] is task and task.finished and task.error is None
+    text = task.result
     assert text is not None and "| size | 0x90 (raw 0x91) |" in text and "PREV_INUSE is clear" in text
     assert bv.reports[-1][0] == f"Heap Lens: chunk at {scenario['unsorted']:#x}"
-    user = plugin.show_user_chunk_command(bv, scenario["used1"] + 16)
+    user = plugin.show_user_chunk_command(bv, scenario["used1"] + 16).result
     assert user is not None and f"# Chunk at {scenario['used1']:#x} (for user pointer" in user
-    hint = plugin.show_chunk_command(bv, scenario["used1"] + 16)
+    hint = plugin.show_chunk_command(bv, scenario["used1"] + 16).result
     assert hint is not None and "looks like a user pointer" in hint
-    assert plugin.show_chunk_command(bv, 0x10) is None
+    failed = plugin.show_chunk_command(bv, 0x10)
+    assert failed.result is None and failed.error is not None and failed.finished
     assert any(level == "error" for level, _ in bn.LOG) and bn.MESSAGES and "chunk at 0x10" in bn.MESSAGES[-1][1]
+
+
+def test_show_chunk_loads_the_stored_report_once(settings_registered):
+    scenario, bv = scenario_view()
+    plugin.analyze_heap_command(bv, scenario.base)  # stores a report that knows the tcache key
+    queries = []
+    query = bv.query_metadata
+
+    def counting(key):
+        queries.append(key)
+        return query(key)
+
+    bv.query_metadata = counting
+    task = plugin.show_chunk_command(bv, scenario["t1"])
+    assert task.result is not None and bn.BackgroundTaskThread.started[-1] is task
+    assert queries == [bn_adapter.METADATA_REPORT]  # the report has the key: no inspection is read
+    stored = query(bn_adapter.METADATA_REPORT)
+    del stored["tcache_key"]
+    bv.store_metadata(bn_adapter.METADATA_REPORT, stored)
+    queries.clear()
+    assert plugin.show_chunk_command(bv, scenario["t1"]).result is not None
+    assert queries == [bn_adapter.METADATA_REPORT, bn_adapter.METADATA_INSPECTION]
 
 
 def test_show_last_report(settings_registered):
     scenario, bv = scenario_view()
-    assert plugin.show_last_report_command(bv) is None and "No Heap Lens report" in bn.MESSAGES[-1][1]
+    none = plugin.show_last_report_command(bv)
+    assert none.result is None and none.error is None and "No Heap Lens report" in bn.MESSAGES[-1][1]
     plugin.analyze_heap_command(bv, scenario.base)
-    live = plugin.show_last_report_command(bv)
+    task = plugin.show_last_report_command(bv)
+    live = task.result
+    assert bn.BackgroundTaskThread.started[-1] is task and task.finished
     assert live is not None and live.startswith("# Heap Lens report\n") and bv.reports[-1][0] == "Heap Lens: last report"
     plugin._LAST.clear()  # a new session: only the stored metadata is left
-    stored = plugin.show_last_report_command(bv)
+    stored = plugin.show_last_report_command(bv).result
     assert stored is not None and stored.startswith("# Heap Lens report (stored)")
 
 
@@ -266,32 +346,51 @@ def test_export_last_report(settings_registered, tmp_path):
     assert plugin.export_report_command(bv) is None  # the save dialog was cancelled
     target = tmp_path / "out.json"
     bn.RESPONSES["save"] = [str(target)]
-    assert plugin.export_report_command(bv) == str(target)
+    task = plugin.export_report_command(bv)
+    assert bn.BackgroundTaskThread.started[-1] is task and task.finished
+    assert task.result == str(target) and task.error is None
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["heap_start"] == scenario.base and data["chunk_count"] == len(data["chunks"])
     assert "Report written to" in bn.MESSAGES[-1][1]
     plugin._LAST.clear()
     bn.RESPONSES["save"] = [str(tmp_path / "stored.json").encode()]
-    assert plugin.export_report_command(bv) == str(tmp_path / "stored.json")
+    assert plugin.export_report_command(bv).result == str(tmp_path / "stored.json")
     bn.RESPONSES["save"] = [str(tmp_path / "missing" / "dir" / "x.json")]
-    assert plugin.export_report_command(bv) is None and bn.MESSAGE_ICONS[-1] == bn.MessageBoxIcon.ErrorIcon
+    failed = plugin.export_report_command(bv)
+    assert failed.result is None and "could not write" in failed.error
+    assert bn.MESSAGE_ICONS[-1] == bn.MessageBoxIcon.ErrorIcon
+
+
+def test_cancelled_export_writes_no_file(settings_registered, tmp_path):
+    scenario, bv = scenario_view()
+    plugin.analyze_heap_command(bv, scenario.base)
+    bn.BackgroundTaskThread.cancel_on_start = True
+    target = tmp_path / "cancelled.json"
+    bn.RESPONSES["save"] = [str(target)]
+    task = plugin.export_report_command(bv)
+    assert task.was_cancelled and task.result is None and task.finished and not target.exists()
+    assert any(level == "warn" and "cancelled" in text for level, text in bn.LOG)
 
 
 def test_remove_annotations_command(settings_registered):
     scenario, bv = scenario_view()
     task = plugin.analyze_heap_command(bv, scenario.base)
-    assert plugin.remove_annotations_command(bv) == task.annotated
+    clear = plugin.remove_annotations_command(bv)
+    assert bn.BackgroundTaskThread.started[-1] is clear and clear.finished
+    assert clear.result == task.annotated
     assert bv.address_comments == {}
     assert re.search(r"Removed comments at \d+ address\(es\), 0 issue tag\(s\)", bn.MESSAGES[-1][1])
 
 
 def test_apply_types_setting(settings_registered):
-    settings_registered.set_bool("heaplens.applyTypes", True)
+    settings_registered.set_bool("heap_lens.applyTypes", True)
     scenario, bv = scenario_view()
     plugin.analyze_heap_command(bv, scenario.base)
     assert str(bv.get_data_var_at(scenario.arena.addr).type) == "struct malloc_state"
-    plugin.remove_annotations_command(bv)
-    assert "applied structure(s)" in bn.MESSAGES[-1][1]
+    clear = plugin.remove_annotations_command(bv)
+    assert clear.error is None and bn.BackgroundTaskThread.started[-1] is clear
+    assert "applied structure(s)" in bn.MESSAGES[-1][1] and "structure type(s)" in bn.MESSAGES[-1][1]
+    assert bv.get_type_by_name("malloc_state") is None
 
 
 # --- errors, cancellation, feedback ------------------------------------------------
@@ -390,7 +489,7 @@ def test_cancel_after_the_analysis(settings_registered, monkeypatch):
 
 
 def test_read_budget_setting(settings_registered):
-    settings_registered.set_integer("heaplens.maxReadBytes", 0x1000)
+    settings_registered.set_integer("heap_lens.maxReadBytes", 0x1000)
     scenario, bv = scenario_view()
     task = plugin.analyze_heap_command(bv, scenario.base)
     assert any("read budget" in note for note in task.report.notes)
@@ -530,7 +629,7 @@ def test_tcache_inspection_keeps_the_heap_analysis(settings_registered, tmp_path
     assert set(tagged) <= set(bv.tagged_addresses)
     assert bn_adapter.load_report(bv)["chunk_count"] == len(heap_task.report.chunks)
     assert bn_adapter.load_inspection(bv)["tcache"] == scenario.tcache_addr
-    shown = plugin.show_last_report_command(bv)
+    shown = plugin.show_last_report_command(bv).result
     assert shown.startswith("# Heap Lens report\n") and plugin.SEPARATOR in shown
     wide, inspection = shown.split(plugin.SEPARATOR)
     assert f"{scenario.base:#x}" in wide and "double_free" in wide
@@ -540,7 +639,7 @@ def test_tcache_inspection_keeps_the_heap_analysis(settings_registered, tmp_path
     data = json.loads((tmp_path / "live.json").read_text(encoding="utf-8"))
     assert data["chunk_count"] == len(heap_task.report.chunks) and data["last_inspection"]["chunk_count"] == 0
     new_session()
-    stored = plugin.show_last_report_command(bv)
+    stored = plugin.show_last_report_command(bv).result
     assert stored.startswith("# Heap Lens report (stored)") and stored.count("# Heap Lens report (stored)") == 2
     bn.RESPONSES["save"] = [str(tmp_path / "stored.json")]
     plugin.export_report_command(bv)
@@ -549,7 +648,7 @@ def test_tcache_inspection_keeps_the_heap_analysis(settings_registered, tmp_path
     # a heap-wide run replaces everything again and drops the inspection
     plugin.analyze_heap_command(bv, scenario.base)
     assert bn_adapter.load_inspection(bv) is None
-    assert plugin.SEPARATOR not in plugin.show_last_report_command(bv)
+    assert plugin.SEPARATOR not in plugin.show_last_report_command(bv).result
 
 
 def test_tcache_inspection_without_an_earlier_analysis(settings_registered):
@@ -557,7 +656,7 @@ def test_tcache_inspection_without_an_earlier_analysis(settings_registered):
     task = plugin.inspect_tcache_command(bv, scenario.tcache_addr)
     assert plugin.KEPT_NOTE not in task.report.notes and bn_adapter.load_inspection(bv) is None
     assert bn_adapter.load_report(bv)["tcache"] == scenario.tcache_addr
-    shown = plugin.show_last_report_command(bv)
+    shown = plugin.show_last_report_command(bv).result
     assert plugin.SEPARATOR not in shown and not any("no arena given" in note for note in task.report.notes)
 
 
@@ -568,3 +667,43 @@ def test_remember_tracks_the_last_heap_wide_result(settings_registered):
     assert plugin._remembered(bv) is tcache and plugin._remembered_wide(bv) is heap
     plugin._remember(bv, "something else")
     assert plugin._remembered_wide(bv) is None and plugin._view_key(bv) not in plugin._LAST_WIDE
+
+
+# --- one analysis per view, and the views of one file kept apart ---------------------------------------
+
+
+class _Unfinished:
+    """Stands in for an analysis task that is still running."""
+
+    finished = False
+
+
+def test_only_one_analysis_runs_per_view(settings_registered):
+    scenario, bv = scenario_view()
+    busy = _Unfinished()
+    plugin._RUNNING[plugin._view_key(bv)] = busy
+    for start in (lambda: plugin.analyze_heap_command(bv, scenario.base), lambda: plugin.analyze_main_heap_command(bv),
+                  lambda: plugin.analyze_all_arenas_command(bv),
+                  lambda: plugin.inspect_arena_command(bv, scenario.arena.addr),
+                  lambda: plugin.inspect_tcache_command(bv, scenario.tcache_addr)):
+        assert start() is None and "already analysing this view" in bn.MESSAGES[-1][1]
+    assert bn.BackgroundTaskThread.started == [] and plugin._RUNNING[plugin._view_key(bv)] is busy
+    _, other = scenario_view()
+    assert plugin.analyze_heap_command(other, scenario.base).report is not None  # another view is not blocked
+    busy.finished = True  # the earlier analysis ended: a new one starts
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task is not None and task.report is not None and task.error is None
+    assert plugin._view_key(bv) not in plugin._RUNNING  # removed again when it finished
+
+
+def test_views_of_one_file_keep_their_own_results(settings_registered):
+    scenario, elf = scenario_view()
+    raw = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    raw.file = elf.file  # one file, two views: they share the session
+    raw.view_type, elf.view_type = "Raw", "ELF"
+    assert plugin._view_key(raw) != plugin._view_key(elf)
+    task = plugin.analyze_heap_command(elf, scenario.base)
+    assert plugin._remembered(elf) is task.report and plugin._remembered(raw) is None
+    shown = plugin.show_last_report_command(raw)
+    assert shown.result is None and "No Heap Lens report" in bn.MESSAGES[-1][1]
+    assert plugin.show_last_report_command(elf).result.startswith("# Heap Lens report\n")

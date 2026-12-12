@@ -1,13 +1,11 @@
 """The chunk view's layout (version, alignment, safe-linking), partial results and the arena search.
 
-The real-process fixtures (see fixtures/real/README.md) are loaded into the
-fake Binary Ninja view, with the libc banner they captured, so the chunk view
-is checked against glibc's own heaps of every version.
+The synthetic process images of ``scene_heaps.py`` are loaded into the fake
+Binary Ninja view, with their version string, so the chunk view is checked
+against heaps of every supported layout.
 """
 
 from __future__ import annotations
-
-import os
 
 import binaryninja as bn
 import pytest
@@ -18,10 +16,9 @@ from heap_lens.core.errors import AnalysisCancelled
 from heap_lens.core.params import HeapParams
 
 from synthetic_heap import standard_heap
-from test_real_heaps import PATHS, alignment_of, endian_of, load, version_of
+from test_scene_heaps import SCENES, alignment_of, endian_of, label, load, version_of
 
 ARCH_NAMES = {"x86_64": "x86_64", "x86": "x86", "aarch64": "aarch64", "armv7": "armv7", "s390x": "s390x"}
-IDS = [os.path.basename(path)[:-5] for path in PATHS]
 
 
 @pytest.fixture(autouse=True)
@@ -31,8 +28,8 @@ def _forget_detections():
     bn_adapter._DETECTED.clear()
 
 
-def fixture_view(path):
-    fixture, regions = load(path)
+def fixture_view(scene_id):
+    fixture, regions = load(scene_id)
     endian = bn.Endianness.BigEndian if endian_of(fixture) == "big" else bn.Endianness.LittleEndian
     bv = bn.BinaryView(arch=bn.Architecture(ARCH_NAMES[fixture["arch"]], fixture["ptrsize"], endian))
     for start, data in regions:
@@ -61,9 +58,9 @@ def check_layout(fixture, view, params):
         assert view.fd_revealed is None
 
 
-@pytest.mark.parametrize("path", PATHS, ids=IDS)
-def test_chunk_view_without_a_stored_analysis_uses_the_libc_banner(settings_registered, path):
-    fixture, bv = fixture_view(path)
+@pytest.mark.parametrize("scene_id", SCENES)
+def test_chunk_view_without_a_stored_analysis_uses_the_libc_banner(settings_registered, scene_id):
+    fixture, bv = fixture_view(scene_id)
     for pointer in used_pointers(fixture):
         view, params = bn_adapter.inspect_chunk_at(bv, pointer, user_pointer=True)
         check_layout(fixture, view, params)
@@ -72,8 +69,8 @@ def test_chunk_view_without_a_stored_analysis_uses_the_libc_banner(settings_regi
 
 @pytest.mark.parametrize("name", ["2.23-i386", "2.27-x86_64", "2.43-x86_64-threads", "2.43-i386", "2.35-s390x"])
 def test_chunk_view_reuses_the_stored_analysis(settings_registered, name):
-    path = next(path for path in PATHS if name in path)
-    fixture, bv = fixture_view(path)
+    scene_id = next(scene_id for scene_id in SCENES if name in scene_id)
+    fixture, bv = fixture_view(scene_id)
     report = bn_adapter.analyze_view(bv, heap_start=fixture["heap"][0])
     bn_adapter.store_report(bv, report)
     searched = []
@@ -88,13 +85,12 @@ def test_chunk_view_reuses_the_stored_analysis(settings_registered, name):
 
 
 def test_glibc_2_43_chunk_view_has_its_bins(settings_registered):
-    path = next(path for path in PATHS if "2.43-x86_64-threads" in path)
-    fixture, bv = fixture_view(path)
-    first = next(ptr for name, ptr in fixture["labels"] if name == "first_used")
+    fixture, bv = fixture_view("glibc-2.43-x86_64-threads")
+    first = label(fixture, "first_used")
     view, used = bn_adapter.inspect_chunk_at(bv, first, user_pointer=True)
     assert used.glibc_version == (2, 43) and used.tcache_nbins == 76 and not used.has_fastbins
     assert view.bins and not any(label.startswith("fastbin") for label, _ in view.bins)
-    mmapped = next(ptr for name, ptr in fixture["labels"] if name == "mmapped_used")
+    mmapped = label(fixture, "mmapped_used")
     view, _ = bn_adapter.inspect_chunk_at(bv, mmapped, user_pointer=True)
     assert view.munmap_ok is True and view.warnings == () and view.bins == ()
 
@@ -105,9 +101,9 @@ def test_chunk_view_layout_sources(settings_registered):
     bv.add_segment(scenario.mapping, scenario.heap.to_bytes())
     opts, source = bn_adapter.chunk_view_options(bv)  # no banner, no report: the default, said so
     assert opts.glibc_version == (2, 35) and "default 2.35" in source
-    settings_registered.set_string("heaplens.glibcVersion", "2.23")
+    settings_registered.set_string("heap_lens.glibcVersion", "2.23")
     opts, source = bn_adapter.chunk_view_options(bv)
-    assert opts.glibc_version == (2, 23) and "setting heaplens.glibcVersion" in source
+    assert opts.glibc_version == (2, 23) and "setting heap_lens.glibcVersion" in source
     view, params = bn_adapter.inspect_chunk_at(bv, scenario["t1"])
     assert params.glibc_version == (2, 23) and not any(label.startswith("tcache") for label, _ in view.bins)
     assert view.fd_revealed is None and view.safe_linking is False
@@ -146,7 +142,7 @@ def test_cached_detection_runs_again_when_the_view_extent_changes(settings_regis
     assert bn_adapter.detect_glibc_version_cached(bv) is None
     assert bn_adapter.detect_glibc_version_cached(bv) is None
     assert len(searches) == 1  # "not found" is cached while the view is unchanged
-    banner = b"GNU C Library (Ubuntu GLIBC 2.27-3ubuntu1) stable release version 2.27.\n\x00"
+    banner = b"GNU C Library (Example GLIBC 2.27-3example1) stable release version 2.27.\n\x00"
     bv.add_segment(0x7F0000000000, banner)  # the libc data becomes readable later
     found = bn_adapter.detect_glibc_version_cached(bv)
     assert len(searches) == 2 and found is not None and found[0] == (2, 27)
@@ -170,18 +166,17 @@ def test_view_extent_tolerates_odd_views():
 
 
 def test_a_setting_made_after_the_analysis_wins_over_the_stored_layout(settings_registered):
-    path = next(path for path in PATHS if "2.27-x86_64" in path)
-    fixture, bv = fixture_view(path)
+    fixture, bv = fixture_view("glibc-2.27-x86_64-threads")
     report = bn_adapter.analyze_view(bv, heap_start=fixture["heap"][0])
     bn_adapter.store_report(bv, report)
     stored = bn_adapter.load_report(bv)
     assert stored["requested_glibc"] == "2.27" and "libc banner" in stored["requested_glibc_source"]
     opts, source = bn_adapter.chunk_view_options(bv)
     assert "of the last analysis" in source and opts.glibc_version == (2, 27)
-    settings_registered.set_string("heaplens.glibcVersion", "2.23")  # set after the analysis
+    settings_registered.set_string("heap_lens.glibcVersion", "2.23")  # set after the analysis
     opts, source = bn_adapter.chunk_view_options(bv)
     assert opts.glibc_version == (2, 23) and opts.trust_version
-    assert source == ("glibc version: setting heaplens.glibcVersion (2.23), set after the last analysis, which used "
+    assert source == ("glibc version: setting heap_lens.glibcVersion (2.23), set after the last analysis, which used "
                       "glibc 2.27; run the analysis again to use its layout")
     pointer = used_pointers(fixture)[0]
     view, params = bn_adapter.inspect_chunk_at(bv, pointer, user_pointer=True)
@@ -192,21 +187,21 @@ def test_a_setting_made_after_the_analysis_wins_over_the_stored_layout(settings_
     assert bn_adapter.load_report(bv)["requested_glibc_source"] == bn_adapter.SETTING_VERSION_SOURCE
     opts, source = bn_adapter.chunk_view_options(bv)
     assert "of the last analysis" in source
-    settings_registered.set_string("heaplens.glibcVersion", "auto")  # back to auto: the stored layout stays
+    settings_registered.set_string("heap_lens.glibcVersion", "auto")  # back to auto: the stored layout stays
     opts, source = bn_adapter.chunk_view_options(bv)
     assert "of the last analysis" in source
 
 
 @pytest.mark.parametrize("stored, setting, overrides", [
     # the analysis was started with the setting 2.31 and corrected it to 2.27: the correction stays
-    ({"glibc": "2.27", "requested_glibc": "2.31", "requested_glibc_source": "setting heaplens.glibcVersion"},
+    ({"glibc": "2.27", "requested_glibc": "2.31", "requested_glibc_source": "setting heap_lens.glibcVersion"},
      "2.31", False),
-    ({"glibc": "2.27", "requested_glibc": "2.31", "requested_glibc_source": "setting heaplens.glibcVersion"},
+    ({"glibc": "2.27", "requested_glibc": "2.31", "requested_glibc_source": "setting heap_lens.glibcVersion"},
      "2.35", True),
     ({"glibc": "2.27", "requested_glibc": "2.27", "requested_glibc_source": "libc banner at 0x10"}, "2.27", True),
     # older reports without the requested version: compared with what they used
-    ({"glibc": "2.27", "glibc_source": "setting heaplens.glibcVersion"}, "2.27", False),
-    ({"glibc": "2.27", "glibc_source": "setting heaplens.glibcVersion"}, "2.31", True),
+    ({"glibc": "2.27", "glibc_source": "setting heap_lens.glibcVersion"}, "2.27", False),
+    ({"glibc": "2.27", "glibc_source": "setting heap_lens.glibcVersion"}, "2.31", True),
     ({"glibc": "2.27", "glibc_source": "libc banner at 0x10"}, "2.27", True),
     ({"glibc": "2.27", "requested_glibc": "9.9", "requested_glibc_source": "x"}, "2.31", True),  # unreadable
     ({"glibc": "2.27", "requested_glibc": "2.31"}, "auto", False),  # no explicit setting
@@ -214,7 +209,7 @@ def test_a_setting_made_after_the_analysis_wins_over_the_stored_layout(settings_
 def test_setting_changed_since(settings_registered, stored, setting, overrides):
     bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
     bv.store_metadata(bn_adapter.METADATA_REPORT, dict(stored, malloc_alignment=16))
-    settings_registered.set_string("heaplens.glibcVersion", setting)
+    settings_registered.set_string("heap_lens.glibcVersion", setting)
     opts = bn_adapter.options_from_settings(bv, detect=False)
     layout = bn_adapter.stored_layout(bv, 8, "little")
     assert bn_adapter.setting_changed_since(opts, layout) is overrides
@@ -264,7 +259,7 @@ def test_stored_layout_keeps_the_safe_linking_setting_when_the_report_has_none(s
     bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
     bv.add_segment(scenario.mapping, scenario.heap.to_bytes())
     bv.store_metadata(bn_adapter.METADATA_REPORT, {"glibc": "2.35", "malloc_alignment": 16})
-    settings_registered.set_string("heaplens.safeLinking", "off")
+    settings_registered.set_string("heap_lens.safeLinking", "off")
     opts, source = bn_adapter.chunk_view_options(bv)
     assert opts.safe_linking is False and source == ("glibc version, MALLOC_ALIGNMENT and safe-linking of the "
                                                      "last analysis")
@@ -339,8 +334,8 @@ def test_annotate_keep_previous_adds_beside_earlier_annotations(settings_registe
         assert set(text.splitlines()) <= set(bv.get_comment_at(addr).splitlines())
     assert bv.get_comment_at(scenario.tcache_addr).startswith("my note\n[heap-lens] tcache_perthread_struct")
     assert set(tags) <= set(bv.tagged_addresses)
-    assert set(bv.query_metadata(bn_adapter.METADATA_ANNOTATED)) >= set(comments)
-    assert set(bv.query_metadata(bn_adapter.METADATA_TAGGED)) == set(tags)
+    assert set(bv.query_metadata(bn_adapter.METADATA_ANNOTATED)["addresses"]) >= set(comments)
+    assert set(bv.query_metadata(bn_adapter.METADATA_TAGGED)["addresses"]) == set(tags)
     again = bn_adapter.annotate(bv, tcache_only, keep_previous=True)  # nothing new: no duplicate lines
     assert again.annotated == second.annotated
     assert bv.get_comment_at(scenario.tcache_addr).count("tcache_perthread_struct") == 1
@@ -381,6 +376,28 @@ def test_find_arena_for_heap_reports_progress(settings_registered):
     assert stages[0] == "looking for the arena: walking the heap to its top chunk"
     assert any("searching the view for the top chunk pointer" in stage for stage in stages)
     assert any("place(s) hold" in stage for stage in stages)
+
+
+def test_copies_of_the_top_pointer_in_the_heap_do_not_hide_the_arena(settings_registered):
+    scenario = standard_heap()
+    top = scenario["top"]
+    spray = scenario["large1"] + 0x40  # user data of a free chunk: the headers the walk reads stay intact
+    for index in range(bn_adapter.MAX_TOP_HITS + 8):
+        scenario.heap.put(spray + 8 * index, top)
+    _, bv = synthetic_view_of(scenario)
+    found = bn_adapter.find_arena_for_heap(bv, scenario.base)
+    assert found is not None and found[0] == scenario.arena.addr
+    hits = list(bn_adapter._hits(bv, top.to_bytes(8, "little"), limit=3, skip=(scenario.mapping, scenario.heap.end)))
+    assert hits and all(not scenario.mapping <= hit < scenario.heap.end for hit in hits)
+    assert len(list(bn_adapter._hits(bv, top.to_bytes(8, "little"), limit=3))) == 3  # without skip: all in the heap
+
+
+def synthetic_view_of(scenario):
+    bv = bn.BinaryView(arch=bn.Architecture("x86_64", 8))
+    bv.add_segment(scenario.mapping, scenario.heap.to_bytes())
+    page = scenario.arena.addr & ~0xFFF
+    bv.add_segment(page, bytes(scenario.arena.addr - page) + scenario.builder.arena_bytes() + bytes(0x100))
+    return scenario, bv
 
 
 @pytest.mark.parametrize("stop_at", ["walking the heap", "searching the view", "place(s) hold"])
