@@ -152,6 +152,8 @@ SOURCE_VERSION = "glibc version"
 MAX_RESYNCS = 256
 SCAN_LIMIT = 256 * 1024
 """Bytes scanned forward for a trustworthy chunk header after a corrupted one."""
+SCAN_BUDGET = 16 * SCAN_LIMIT
+"""Bytes of address space one analysis (or one arena set) may scan in all while resynchronising."""
 CHAIN_PROOF = 3
 """Consecutive valid headers that make a scanned position trustworthy."""
 MAX_ISSUES_PER_KIND = 10_000
@@ -590,8 +592,25 @@ def _trusted_chain(reader: ByteReader, params: HeapParams, addr: int, limit: int
     return True
 
 
+class _ScanBudget:
+    """Address space the resynchronisation scans of one analysis may still cover (shared by all regions/arenas).
+
+    Without it a crafted heap whose every scan window fails near its end
+    makes each region (and each arena that points into it) scan
+    ``MAX_RESYNCS`` times ``SCAN_LIMIT`` bytes while yielding few chunks.
+    """
+
+    __slots__ = ("left", "exhausted", "noted")
+
+    def __init__(self, total: Optional[int] = None) -> None:
+        self.left = SCAN_BUDGET if total is None else total
+        self.exhausted = False
+        self.noted = False
+
+
 def _resume_point(reader: ByteReader, params: HeapParams, bad: int, limit: int, known: Sequence[int],
-                  anchors: Set[int], scan: bool, ticker: Ticker) -> Optional[Tuple[int, str]]:
+                  anchors: Set[int], scan: bool, ticker: Ticker,
+                  budget: Optional[_ScanBudget] = None) -> Optional[Tuple[int, str]]:
     """Where the walk resumes after the corrupted header at ``bad`` (``known`` is sorted)."""
     index = bisect_right(known, bad)
     while index < len(known) and known[index] < limit and not reader.contains(known[index], 2 * params.ptrsize):
@@ -602,6 +621,11 @@ def _resume_point(reader: ByteReader, params: HeapParams, bad: int, limit: int, 
         position = params.first_chunk_at(bad + params.malloc_alignment)
         scanned = 0
         while position < stop:
+            if budget is not None:
+                if budget.left <= 0:
+                    budget.exhausted = True
+                    break
+                budget.left -= params.malloc_alignment
             scanned += 1
             ticker.tick(scanned, "positions scanned while resynchronising")
             if _trusted_chain(reader, params, position, limit, anchors):
@@ -614,7 +638,7 @@ def _resume_point(reader: ByteReader, params: HeapParams, bad: int, limit: int, 
 
 def _walk_region(
     reader: ByteReader, params: HeapParams, region: HeapRegion, *, top: Optional[int], max_chunks: int,
-    known: Sequence[int], resync: bool, ticker: Ticker,
+    known: Sequence[int], resync: bool, ticker: Ticker, scan_budget: Optional[_ScanBudget] = None,
 ) -> Tuple[HeapWalk, List[Issue], List[str]]:
     issues: List[Issue] = []
     notes: List[str] = []
@@ -640,7 +664,7 @@ def _walk_region(
         if walk.status == WALK_TRUNCATED and bad + 2 * params.ptrsize > limit:
             break  # the region really ends here
         found = _resume_point(reader, params, bad, limit, known, anchors, scan=walk.status != WALK_TRUNCATED,
-                              ticker=ticker)
+                              ticker=ticker, budget=scan_budget)
         if found is None:
             break
         resume, how = found
@@ -656,6 +680,10 @@ def _walk_region(
                                 f"no valid chunk chain from {bad:#x} to {resume:#x} ({reason}); the walk resumed "
                                 f"at {resume:#x}, {how}"))
         start = resume
+    if scan_budget is not None and scan_budget.exhausted and not scan_budget.noted:
+        scan_budget.noted = True
+        notes.append("the resynchronisation scan budget (shared by all heap regions and arenas) was used up; later "
+                     "corrupted regions resume only at chunks a free list or the arena points to")
     merged = merge_walks(walks, gaps) if len(walks) > 1 else walks[0]
     return merged, issues, notes
 
@@ -1120,6 +1148,27 @@ def analyze_heap(
     (:class:`~.errors.AnalysisCancelled`).  At least one address is
     required; only invalid arguments raise :class:`~.errors.ParseError`.
     """
+    return _analyze_heap(data, heap_start, arena_addr=arena_addr, tcache_addr=tcache_addr, options=options,
+                         base=base, main_arena=main_arena, mp_addr=mp_addr, global_max_fast_addr=global_max_fast_addr,
+                         discover=discover, progress=progress, scan_budget=_ScanBudget())
+
+
+def _analyze_heap(
+    data: object,
+    heap_start: Optional[int] = None,
+    *,
+    arena_addr: Optional[int] = None,
+    tcache_addr: Optional[int] = None,
+    options: Optional[AnalysisOptions] = None,
+    base: int = 0,
+    main_arena: Optional[int] = None,
+    mp_addr: Optional[int] = None,
+    global_max_fast_addr: Optional[int] = None,
+    discover: bool = False,
+    progress: object = None,
+    scan_budget: _ScanBudget,
+) -> HeapReport:
+    """:func:`analyze_heap` with a resynchronisation scan budget the caller may share between analyses."""
     opts = AnalysisOptions() if options is None else options
     if not isinstance(opts, AnalysisOptions):
         raise ParseError(f"options must be AnalysisOptions, not {type(opts).__name__}")
@@ -1313,7 +1362,8 @@ def analyze_heap(
         if remaining <= 0:
             break
         walked, walk_issues, walk_notes = _walk_region(reader, params, region, top=top_addr, max_chunks=remaining,
-                                                       known=known, resync=opts.resync, ticker=ticker)
+                                                       known=known, resync=opts.resync, ticker=ticker,
+                                                       scan_budget=scan_budget)
         # A region that ends before its first chunk header still costs one unit, so that a chain of
         # thousands of empty heap regions cannot be walked for free.
         remaining -= max(1, len(walked.chunks))
@@ -1471,6 +1521,7 @@ def analyze_arenas(
     if not ring:
         ring = (main_arena,)
     reports: List[HeapReport] = []
+    scan_budget = _ScanBudget()
     chunks_left, entries_left, issues_left = opts.max_chunks, opts.max_chain, MAX_ISSUES_PER_SET
     for position, addr in enumerate(ring):
         if reports and (chunks_left <= 0 or entries_left <= 0 or issues_left <= 0):
@@ -1485,10 +1536,11 @@ def analyze_arenas(
             reports[-1] = replace(reports[-1], notes=tuple(reports[-1].notes) + (note,))
             break
         ticker.report(f"arena {position + 1} of {len(ring)} at {addr:#x}")
-        report = analyze_heap(memory, arena_addr=addr, options=replace(opts, max_chunks=chunks_left,
-                                                                        max_chain=entries_left),
-                              main_arena=main_arena, mp_addr=mp_addr if addr == main_arena else None,
-                              global_max_fast_addr=global_max_fast_addr, discover=True, progress=ticker)
+        report = _analyze_heap(memory, arena_addr=addr, options=replace(opts, max_chunks=chunks_left,
+                                                                         max_chain=entries_left),
+                               main_arena=main_arena, mp_addr=mp_addr if addr == main_arena else None,
+                               global_max_fast_addr=global_max_fast_addr, discover=True, progress=ticker,
+                               scan_budget=scan_budget)
         chunks_left -= max(len(report.chunks), len(report.heaps))  # an empty heap region costs one chunk
         entries_left -= sum(len(walk.entries) for walk in report.bins)
         issues_left -= len(report.issues)

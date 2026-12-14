@@ -145,6 +145,14 @@ def test_invalid_settings_fall_back_with_warnings_and_notes(settings_registered)
     assert "heapMaxSize" in notes
 
 
+def test_heap_max_size_above_the_registered_maximum_falls_back(settings_registered):
+    # Binary Ninja stores a number setting above its registered maxValue (1 TiB) without complaint.
+    settings_registered.set_integer("heap_lens.heapMaxSize", 1 << 41)
+    options = bn_adapter.options_from_settings(bn.BinaryView())
+    assert options.heap_max_size is None
+    assert any("heapMaxSize 0x20000000000" in note for note in options.setting_notes)
+
+
 def test_glibc_version_detection():
     banner = b"\x00" * 64 + b"GNU C Library (Example GLIBC 2.39-0example8.12) stable release version 2.39.\n"
     bv = bn.BinaryView(banner, start=0x7000)
@@ -905,3 +913,50 @@ def test_reports_of_release_1_0_0_name_the_version_setting_the_old_way(settings_
     assert layout.requested == ((2, 27), bn_adapter.SETTING_VERSION_SOURCE)
     opts = bn_adapter.options_from_settings(bv, detect=False)
     assert bn_adapter.setting_changed_since(opts, layout) is False  # the same setting, not changed since
+
+
+def test_clear_annotations_keeps_types_heap_lens_never_defines(settings_registered):
+    # A crafted or stale typedefs record must not make Clear Annotations delete the user's own types.
+    bv = bn.BinaryView()
+    user_type = bn.Type("struct MyProtocolHeader")
+    bv.define_user_type("MyProtocolHeader", user_type)
+    bv.store_metadata(bn_adapter.METADATA_TYPEDEFS, {"version": bn_adapter.STATE_VERSION,
+                                                     "types": {"MyProtocolHeader": "x", "malloc_chunk": "x"}})
+    cleared = bn_adapter.clear_annotations(bv)
+    assert bv.get_type_by_name("MyProtocolHeader") is user_type and cleared.type_names == 1
+
+
+def test_stored_address_lists_are_capped_and_clear_polls_cancellation(settings_registered, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "STORED_ADDRESS_LIMIT", 100)
+    monkeypatch.setattr(bn_adapter, "CANCEL_POLL", 16)
+    bv = bn.BinaryView()
+    bv.store_metadata(bn_adapter.METADATA_ANNOTATED, {"version": bn_adapter.STATE_VERSION,
+                                                      "addresses": list(range(0, 8 * 1000, 8))})
+    assert bn_adapter._annotated_addresses(bv) == list(range(0, 800, 8))
+    assert any(level == "warn" and "more than 100 addresses" in text for level, text in bn.LOG)
+    polls = []
+
+    def check_cancel(stage):
+        polls.append(stage)
+        if len(polls) == 3:
+            raise AnalysisCancelled("cancelled")
+
+    with pytest.raises(AnalysisCancelled):
+        bn_adapter.clear_annotations(bv, check_cancel)
+    assert polls == ["removing the comments"] * 3
+    assert bn_adapter.clear_annotations(bv).comments == 0
+
+
+def test_trim_oldest_tolerates_entries_removed_by_another_thread():
+    class Racing(dict):
+        """Another thread removes the oldest key between ``iter()`` and ``pop()``."""
+
+        def __iter__(self):
+            keys = list(super().__iter__())
+            super().pop(keys[0], None)
+            return iter(keys)
+
+    store = Racing((key, key) for key in range(12))
+    bn_adapter.trim_oldest(store, 8)
+    assert len(store) <= 8 and 11 in store
+    bn_adapter.trim_oldest({}, 0)

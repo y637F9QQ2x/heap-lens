@@ -23,7 +23,7 @@ _LAST_WIDE: Dict[Any, Any] = {}
 """The last result of each view that walked a heap, kept when a later inspection walked none."""
 _LAST_LIMIT = 8
 _RUNNING: Dict[Any, Any] = {}
-"""The analysis task of each view while it runs: one view runs one analysis at a time."""
+"""The analysis (or Clear Annotations) task of each view while it runs: one view runs one at a time."""
 
 
 def _setting(name: str, properties: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -260,8 +260,7 @@ def _view_key(bv: Any) -> Any:
 def _bounded_put(store: Dict[Any, Any], key: Any, value: Any) -> None:
     store.pop(key, None)
     store[key] = value
-    while len(store) > _LAST_LIMIT:
-        store.pop(next(iter(store)))
+    bn_adapter.trim_oldest(store, _LAST_LIMIT)
 
 
 def _remember(bv: Any, result: Any) -> None:
@@ -379,7 +378,9 @@ class HeapTask(binaryninja.BackgroundTaskThread):
                 notes += self._locate_arena(options)
             if notes:
                 options = _with_notes(options, notes)
-            max_bytes = bn_adapter.setting("heap_lens.maxReadBytes", "int", bn_adapter.DEFAULT_MAX_READ, bv)
+            # Binary Ninja stores number settings outside their registered range: clamp to it.
+            max_bytes = min(max(bn_adapter.setting("heap_lens.maxReadBytes", "int", bn_adapter.DEFAULT_MAX_READ, bv),
+                                4096), 1 << 32)
             result = self._analyze(options, max_bytes)
             if self.cancelled:
                 raise AnalysisCancelled("cancelled after the analysis")
@@ -391,7 +392,7 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             bn_adapter.store_report(bv, result)
             _remember(bv, result)
             if bn_adapter.setting("heap_lens.annotate", "bool", True, bv):
-                limit = bn_adapter.setting("heap_lens.maxComments", "int", 10_000, bv)
+                limit = min(max(bn_adapter.setting("heap_lens.maxComments", "int", 10_000, bv), 0), 1_000_000)
                 tags = bn_adapter.setting("heap_lens.tagIssues", "bool", True, bv)
                 self.annotated = bn_adapter.annotate(bv, result, max_comments=limit, tags=tags,
                                                      keep_previous=partial).annotated
@@ -420,8 +421,8 @@ class HeapTask(binaryninja.BackgroundTaskThread):
 BUSY = "Heap Lens is already analysing this view; wait for it to finish or cancel it."
 
 
-def _start(bv: Any, task: HeapTask) -> Optional[HeapTask]:
-    """Start ``task`` unless an analysis of the same view is still running (then say so and return ``None``).
+def _start(bv: Any, task: Any) -> Optional[Any]:
+    """Start ``task`` unless an analysis or clear of the same view is still running (then say so, return ``None``).
 
     The check runs on the main thread, where the commands run, and dictionary
     operations are atomic, so no lock is needed.
@@ -457,6 +458,8 @@ class _CommandTask(binaryninja.BackgroundTaskThread):
         self.result: Any = None
         self.error: Optional[str] = None
         self.was_cancelled = False
+        self.key: Any = None
+        """The view key under which :func:`_start` registered this task in ``_RUNNING`` (else ``None``)."""
 
     def is_cancelled(self) -> bool:
         return bool(self.cancelled)
@@ -482,6 +485,8 @@ class _CommandTask(binaryninja.BackgroundTaskThread):
             self.error = f"unexpected error: {exc!r}"
             _message(f"{self.title}: unexpected error: {exc!r}", error=True)
         finally:
+            if self.key is not None and _RUNNING.get(self.key) is self:
+                _RUNNING.pop(self.key, None)
             self.finish()
 
 
@@ -731,17 +736,19 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
     return _run_command("export", work)
 
 
-def remove_annotations_command(bv: Any) -> _CommandTask:
+def remove_annotations_command(bv: Any) -> Optional[_CommandTask]:
     """Remove the comments, tags and applied structures Heap Lens added to this view.
 
     Runs in a background task (one undo action); its ``result`` is the
-    number of addresses whose comments were cleaned.
+    number of addresses whose comments were cleaned.  Like an analysis it
+    is registered per view, so it never interleaves with an analysis that
+    stores and annotates the same view (``None`` when one is running).
     """
     _prepare(bv)
 
     def work(task: _CommandTask) -> int:
         task.check_cancel("removing the annotations")
-        result = bn_adapter.clear_annotations(bv)
+        result = bn_adapter.clear_annotations(bv, task.check_cancel)
         parts = [f"comments at {result.comments} address(es)", f"{result.tags} issue tag(s)"]
         if result.types:
             parts.append(f"{result.types} applied structure(s)")
@@ -750,7 +757,9 @@ def remove_annotations_command(bv: Any) -> _CommandTask:
         _message("Removed " + ", ".join(parts) + ".")
         return result.comments
 
-    return _run_command("clear annotations", work)
+    task = _CommandTask("clear annotations", work)
+    task.key = _view_key(bv)
+    return _start(bv, task)
 
 
 COMMANDS: List[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]]] = [

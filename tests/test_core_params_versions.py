@@ -56,6 +56,31 @@ def test_large_tcache_index_arithmetic():
     assert HeapParams().tcache_index(0x420) is None  # 64-bin tcache before glibc 2.42
 
 
+def test_glibc_242_large_tcache_pivot_is_the_usable_size():
+    # glibc 2.42: MAX_TCACHE_SMALL_SIZE = tidx2usize(63); 2.43 switched to tidx2csize(63).
+    i386_242 = HeapParams(ptrsize=4, glibc_version=(2, 42), malloc_alignment=16)
+    assert i386_242.tcache_large_pivot == 0x3FC
+    assert i386_242.tcache_index(0x400) == 63
+    assert i386_242.tcache_index(0x410) == 65 and i386_242.tcache_index(0x7F0) == 65
+    assert i386_242.tcache_index(0x800) == 66
+    assert i386_242.tcache_size_range(65) == (0x410, 0x7F0)
+    assert i386_242.tcache_size_range(66) == (0x800, 0xFF0)
+    i386_243 = HeapParams(ptrsize=4, glibc_version=(2, 43), malloc_alignment=16)
+    assert i386_243.tcache_large_pivot == 0x400
+    assert i386_243.tcache_index(0x410) == 64 and i386_243.tcache_size_range(64) == (0x410, 0x7F0)
+    amd64_242 = HeapParams(glibc_version=(2, 42))
+    assert amd64_242.tcache_large_pivot == 0x408 and amd64_242.tcache_index(0x420) == 64
+
+
+def test_tcache_index_rounds_misaligned_sizes_like_glibc():
+    # glibc 2.42+: csize2tidx(x) = (x - MINSIZE) / MALLOC_ALIGNMENT (floor); earlier: round up.
+    assert HeapParams(glibc_version=(2, 41)).tcache_index(0x28) == 1
+    assert HeapParams(glibc_version=(2, 42)).tcache_index(0x28) == 0
+    assert HeapParams(glibc_version=(2, 43)).tcache_index(0x28) == 0
+    assert HeapParams(glibc_version=(2, 42)).tcache_index(0x418) == 63
+    assert HeapParams(glibc_version=(2, 41)).tcache_index(0x418) is None
+
+
 @pytest.mark.parametrize("params", [HeapParams(), HeapParams(ptrsize=4), HeapParams(ptrsize=4, malloc_alignment=16),
                                     HeapParams(malloc_alignment=32)])
 def test_bin_size_ranges_invert_bin_index(params):

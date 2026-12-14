@@ -96,6 +96,7 @@ __all__ = [
     "stored_layout",
     "supported_view",
     "tcache_from_selection",
+    "trim_oldest",
     "view_endianness",
     "view_memory",
     "view_pointer_size",
@@ -315,6 +316,23 @@ def migrate_view_settings(bv: Any, definitions: Sequence[Tuple[str, Dict[str, An
     return written
 
 
+def trim_oldest(store: Dict[Any, Any], limit: int) -> None:
+    """Drop the oldest entries of ``store`` until it holds at most ``limit``.
+
+    Worker threads of different views share these caches without a lock: an
+    entry another thread already removed, or a change during ``iter()``, is
+    not an error here.
+    """
+    while len(store) > limit:
+        try:
+            oldest = next(iter(store))
+        except StopIteration:
+            return
+        except RuntimeError:  # changed size during iteration: look again
+            continue
+        store.pop(oldest, None)
+
+
 def _clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
@@ -430,8 +448,7 @@ def detect_glibc_version_cached(bv: Any) -> Optional[Tuple[Tuple[int, int], str]
     if key is not None:
         _DETECTED.pop(key, None)  # re-inserted last: the newest entry is evicted last
         _DETECTED[key] = (extent, found)
-        while len(_DETECTED) > DETECTION_CACHE_LIMIT:
-            _DETECTED.pop(next(iter(_DETECTED)))
+        trim_oldest(_DETECTED, DETECTION_CACHE_LIMIT)
     return found
 
 
@@ -495,9 +512,9 @@ def options_from_settings(
         notes.append(f"heap_lens.pageSize {page_size} is invalid ({exc}); 4096 is used")
         page_size = DEFAULT_PAGE_SIZE
     heap_max = setting("heap_lens.heapMaxSize", "int", 0, bv, settings)
-    if heap_max and (heap_max < (1 << 16) or heap_max & (heap_max - 1)):
-        notes.append(f"heap_lens.heapMaxSize {heap_max:#x} is not a power of two of at least 64 KiB; the default is "
-                     f"used")
+    if heap_max and (heap_max < (1 << 16) or heap_max > (1 << 40) or heap_max & (heap_max - 1)):
+        notes.append(f"heap_lens.heapMaxSize {heap_max:#x} is not a power of two from 64 KiB to 1 TiB; the default "
+                     f"is used")
         heap_max = 0
     return AnalysisOptions(
         ptrsize=ptrsize,
@@ -1088,12 +1105,17 @@ def migrate_view_state(bv: Any) -> List[str]:
         moved.append(key)
     if marker is not None:
         _MIGRATED[marker] = True
-        while len(_MIGRATED) > MIGRATION_CACHE_LIMIT:
-            _MIGRATED.pop(next(iter(_MIGRATED)))
+        trim_oldest(_MIGRATED, MIGRATION_CACHE_LIMIT)
     if moved:
         binaryninja.log_info(f"Heap Lens: kept {len(moved)} item(s) of view metadata stored by an older version "
                              f"({', '.join(moved)})")
     return moved
+
+
+STORED_ADDRESS_LIMIT = 2_000_000
+"""Addresses read back from one address list of the view metadata (twice the heap_lens.maxComments maximum)."""
+CANCEL_POLL = 4096
+"""Addresses :func:`clear_annotations` handles between two cancellation checks."""
 
 
 def _stored_addresses(bv: Any, key: str) -> List[int]:
@@ -1103,7 +1125,15 @@ def _stored_addresses(bv: Any, key: str) -> List[int]:
     stored = _state_body(key, stored, "addresses")
     if not isinstance(stored, list):
         return []
-    return [value for value in stored if isinstance(value, int) and not isinstance(value, bool) and value >= 0]
+    addresses: List[int] = []
+    for value in stored:  # view metadata can come from a crafted database: read at most the limit
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            if len(addresses) >= STORED_ADDRESS_LIMIT:
+                binaryninja.log_warn(f"Heap Lens: the view metadata {key} lists more than {STORED_ADDRESS_LIMIT} "
+                                     f"addresses; only the first {STORED_ADDRESS_LIMIT} are used")
+                break
+            addresses.append(value)
+    return addresses
 
 
 def _annotated_addresses(bv: Any) -> List[int]:
@@ -1250,7 +1280,9 @@ def _recorded_types(bv: Any) -> Dict[str, str]:
     stored = _state_body(METADATA_TYPEDEFS, stored, "types")
     if not isinstance(stored, dict):
         return {}
-    return {name: text for name, text in stored.items() if isinstance(name, str) and isinstance(text, str)}
+    # Heap Lens only ever defines STRUCT_NAMES: any other name in a (crafted or stale) record is not ours.
+    return {name: text for name, text in stored.items()
+            if isinstance(name, str) and name in STRUCT_NAMES and isinstance(text, str)}
 
 
 def apply_types(bv: Any, result: Result) -> int:
@@ -1314,21 +1346,29 @@ class ClearResult:
     """Structure types Heap Lens had defined and removed again."""
 
 
-def clear_annotations(bv: Any) -> ClearResult:
-    """Remove every Heap Lens comment line, issue tag, applied structure and defined type (one undo action)."""
+def clear_annotations(bv: Any, check_cancel: Optional[Callable[[str], None]] = None) -> ClearResult:
+    """Remove every Heap Lens comment line, issue tag, applied structure and defined type (one undo action).
+
+    ``check_cancel(stage)`` is called every :data:`CANCEL_POLL` addresses; when
+    it raises, the undo action reverts what was already removed.
+    """
     comments = tags = types = type_names = 0
     addresses = _annotated_addresses(bv)
     tagged = _stored_addresses(bv, METADATA_TAGGED)
     typed = _stored_addresses(bv, METADATA_TYPED)
     recorded = _recorded_types(bv)
     with _undo_group(bv):
-        for addr in addresses:
+        for position, addr in enumerate(addresses):
+            if check_cancel is not None and position % CANCEL_POLL == 0:
+                check_cancel("removing the comments")
             current = bv.get_comment_at(addr) or ""
             remaining = "\n".join(_strip_marked(current))
             if remaining != current:
                 bv.set_comment_at(addr, remaining)
                 comments += 1
-        for addr in tagged:
+        for position, addr in enumerate(tagged):
+            if check_cancel is not None and position % CANCEL_POLL == 0:
+                check_cancel("removing the issue tags")
             _remove_tags(bv, addr)
             tags += 1
         getter = getattr(bv, "get_data_var_at", None)

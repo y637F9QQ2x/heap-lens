@@ -80,6 +80,16 @@ def test_mmapped_chunks_and_munmap_alignment():
     assert "NOT aligned" in format_chunk_view(view, X64)
 
 
+def test_munmap_requires_a_power_of_two_user_pointer_page_offset():
+    # Mapping page aligned (base page + 0, length 0x2000) but mem & 0xfff = 0x30: glibc aborts.
+    page = 0x7FFFF7000000
+    fake = bytes(0x20) + encode_chunk_header(0x20, 0x1FE0, ("IS_MMAPPED",)) + bytes(0x10)
+    view = inspect_chunk(ByteReader(Memory.from_bytes(fake, page)), X64, page + 0x20, page_size=0x1000)
+    assert view.mmap_base == page and view.mmap_size == 0x2000
+    assert view.munmap_ok is False and "power of two" in view.warnings[-1]
+    assert "NOT aligned" in format_chunk_view(view, X64)
+
+
 def test_key_comparison_and_rendering():
     scenario = standard_heap(HeapParams(glibc_version=(2, 31)))
     reader = reader_for(scenario)

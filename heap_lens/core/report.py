@@ -65,6 +65,12 @@ HEAPS_SHOWN = 16
 """Heap regions the Heap row of a Markdown report lists before it only says how many more there are."""
 MAX_LINES_PER_ADDRESS = 16
 """Comment lines :func:`annotations_for_set` keeps at one address, before a line that counts the others."""
+STORED_NOTES_SHOWN = 200
+"""Notes a stored report shows (all arena sections together) before it only says how many more there are."""
+STORED_LISTS_SHOWN = 2000
+"""Free-list rows a stored report shows (all arena sections together) before it only says how many more there are."""
+STORED_TEXT_LIMIT = 1024
+"""Characters of one stored string (view metadata) that a stored report shows."""
 _CAPPED_LISTS = ("heaps", "chunks", "bins", "issues")
 """Lists of :func:`report_to_dict` that hold at most ``max_items`` entries (for an arena set: all arenas together)."""
 
@@ -520,7 +526,14 @@ def _int(value: Any) -> Optional[int]:
 
 
 def _text(value: Any) -> str:
-    return value if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    return value if len(value) <= STORED_TEXT_LIMIT else value[:STORED_TEXT_LIMIT] + "..."
+
+
+def _stored_notes(data: Mapping[str, Any]) -> List[str]:
+    value = data.get("notes")
+    return [note for note in value if isinstance(note, str)] if isinstance(value, list) else []
 
 
 def _stored_list(data: Mapping[str, Any], key: str) -> List[Any]:
@@ -533,7 +546,8 @@ def _stored_list(data: Mapping[str, Any], key: str) -> List[Any]:
     return [item for item in value if isinstance(item, Mapping)]
 
 
-def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level: int, max_issues: int) -> List[str]:
+def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level: int, max_issues: int,
+                 max_notes: int = STORED_NOTES_SHOWN, max_lists: int = STORED_LISTS_SHOWN) -> List[str]:
     # Every string here comes from view metadata, which a crafted database can fill with anything: in
     # the Markdown variant it is escaped so that it can add no links or HTML; links come only from
     # _addr() over validated integers.
@@ -557,10 +571,11 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
         out.append(f"| Chunks walked | {count}{f' ({cell(detail)})' if detail else ''} |")
     errors, warnings = _int(data.get("error_count")) or 0, _int(data.get("warning_count")) or 0
     out.append(f"| Issues | {errors} error(s), {warnings} warning(s) |")
-    notes = [note for note in data.get("notes", []) if isinstance(note, str)] if isinstance(
-        data.get("notes"), list) else []
+    notes = _stored_notes(data)
     if notes:
-        out += ["", f"{h2} Notes", ""] + [f"- {cell(note)}" for note in notes]
+        out += ["", f"{h2} Notes", ""] + [f"- {cell(_text(note))}" for note in notes[:max_notes]]
+        if len(notes) > max_notes:
+            out.append(f"- ... {len(notes) - max_notes} more note(s) not shown")
     issues = _stored_list(data, "issues")
     out += ["", f"{h2} Issues ({len(issues)})", ""]
     if issues:
@@ -578,7 +593,7 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
     out += ["", f"{h2} Free lists ({len(bins)})", ""]
     if bins:
         out += ["| List | Size class | Entries | Status | Chain (chunk addresses) |", "|---|---|---|---|---|"]
-        for item in bins:
+        for item in bins[:max_lists]:
             entries = [value for value in item.get("entries", []) if _int(value) is not None] if isinstance(
                 item.get("entries"), list) else []
             chain = " -> ".join(_addr(value, links) for value in entries[:16])
@@ -586,6 +601,8 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
                 chain += f" -> ... (+{len(entries) - 16})"
             out.append(f"| {cell(_text(item.get('label')))} | {cell(_text(item.get('size_class')))} | "
                        f"{_int(item.get('count')) or 0} | {cell(_text(item.get('status')))} | {_cell(chain or '(empty)')} |")
+        if len(bins) > max_lists:
+            out.append(f"| ... | | | | {len(bins) - max_lists} more free list(s) not shown |")
         out += ["", CHAIN_LEGEND, "", STATUS_LEGEND]
     else:
         out.append("All walked free lists are empty.")
@@ -625,12 +642,16 @@ def format_stored_report(data: object, *, max_chunks: int = 2000, links: bool = 
         out = ["# Heap Lens report: all arenas (stored)", "",
                f"{len(arenas)} arena(s); {_int(data.get('error_count')) or 0} error(s), "
                f"{_int(data.get('warning_count')) or 0} warning(s)."]
-        for item in arenas:  # like format_arena_set, the arena sections share max_chunks and max_issues
+        max_notes, max_lists = STORED_NOTES_SHOWN, STORED_LISTS_SHOWN
+        for item in arenas:  # like format_arena_set, the arena sections share the row budgets
             addr = _int(item.get("arena"))
             out += ["", f"## Arena {addr:#x}" if addr is not None else "## Arena", ""]
-            out += _stored_body(item, max_chunks=max_chunks, links=links, level=2, max_issues=max_issues)
+            out += _stored_body(item, max_chunks=max_chunks, links=links, level=2, max_issues=max_issues,
+                                max_notes=max_notes, max_lists=max_lists)
             max_chunks -= min(len(_stored_list(item, "chunks")), max_chunks)
             max_issues -= min(len(_stored_list(item, "issues")), max_issues)
+            max_notes -= min(len(_stored_notes(item)), max_notes)
+            max_lists -= min(len(_stored_list(item, "bins")), max_lists)
         return "\n".join(out) + "\n"
     out = ["# Heap Lens report (stored)", ""]
     out += _stored_body(data, max_chunks=max_chunks, links=links, level=1, max_issues=max_issues)

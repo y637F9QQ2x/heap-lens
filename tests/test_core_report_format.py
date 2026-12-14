@@ -320,3 +320,20 @@ def test_arena_set_with_a_broken_ring():
     assert "the next ring is broken: the arena at 0x10 is not readable" in format_arena_set(arenas)
     assert "the next ring closes at main_arena" in format_arena_set(
         analyze_arenas(threads.memory(), threads.main.arena.addr))
+
+
+def test_stored_report_caps_notes_free_lists_and_text():
+    # Crafted metadata: 200k notes and 20k long free-list rows must not render a report of tens of MB.
+    crafted = {"format": 2, "chunk_count": 0, "notes": ["n" * 100] * 200_000,
+               "bins": [{"label": "x" * 2000, "entries": [1, 2, 3]}] * 20_000}
+    for links in (False, True):
+        text = format_stored_report(crafted, links=links)
+        assert len(text) < 4_000_000  # unbounded before the caps
+        assert "199800 more note(s) not shown" in text and "18000 more free list(s) not shown" in text
+        assert "x" * 1025 not in text and "x" * 1024 + "..." in text
+    sections = {"kind": "arenas", "arenas": [
+        {"arena": 0x1000 * i, "notes": ["note"] * 150, "bins": [{"label": "b", "entries": []}] * 1500}
+        for i in range(1, 3)]}
+    text = format_stored_report(sections)
+    assert text.count("- note") == 200 and "100 more note(s) not shown" in text
+    assert "1000 more free list(s) not shown" in text

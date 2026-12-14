@@ -495,6 +495,15 @@ def test_read_budget_setting(settings_registered):
     assert any("read budget" in note for note in task.report.notes)
 
 
+def test_out_of_range_number_settings_are_clamped(settings_registered):
+    # Binary Ninja keeps values outside the registered range; the analysis must still store and annotate.
+    settings_registered.set_integer("heap_lens.maxComments", 20_000_000)
+    settings_registered.set_integer("heap_lens.maxReadBytes", (1 << 62) + 1)
+    scenario, bv = scenario_view()
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task.error is None and task.report is not None and task.annotated > 0
+
+
 def test_last_reports_are_bounded(settings_registered):
     views = [scenario_view()[1] for _ in range(plugin._LAST_LIMIT + 3)]
     for view in views:
@@ -707,3 +716,24 @@ def test_views_of_one_file_keep_their_own_results(settings_registered):
     shown = plugin.show_last_report_command(raw)
     assert shown.result is None and "No Heap Lens report" in bn.MESSAGES[-1][1]
     assert plugin.show_last_report_command(elf).result.startswith("# Heap Lens report\n")
+
+
+def test_clear_annotations_never_interleaves_with_an_analysis(settings_registered, monkeypatch):
+    scenario, bv = scenario_view()
+    key = plugin._view_key(bv)
+    plugin._RUNNING[key] = _Unfinished()  # an analysis of this view is still storing and annotating
+    assert plugin.remove_annotations_command(bv) is None and "already analysing this view" in bn.MESSAGES[-1][1]
+    assert bn.BackgroundTaskThread.started == []
+    plugin._RUNNING.pop(key)
+    seen = []
+    original = bn_adapter.clear_annotations
+
+    def clear(view, check_cancel=None):
+        seen.append(plugin._RUNNING.get(key))
+        seen.append(plugin.analyze_heap_command(view, scenario.base))  # refused while the clear runs
+        return original(view, check_cancel)
+
+    monkeypatch.setattr(bn_adapter, "clear_annotations", clear)
+    task = plugin.remove_annotations_command(bv)
+    assert task is not None and task.error is None and seen == [task, None]
+    assert key not in plugin._RUNNING  # removed again when it finished

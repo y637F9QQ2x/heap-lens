@@ -157,15 +157,22 @@ def inspect_chunk(
     usable = chunk.usable_size
     if chunk.is_mmapped:
         # munmap_chunk(): (mmap_base (p) | mmap_size (p)) & (pagesize - 1) must be 0
+        # and the page offset of chunk2mem (p) must be a power of two (or 0)
         mmap_base = chunk.addr - params.mmap_base_offset(chunk.prev_size)
         mmap_size = params.mmap_size(chunk.prev_size, chunk.size)
         huge = params.mmap_is_hp(chunk.prev_size)
         usable = params.mmapped_usable_size(chunk.size) if chunk.size >= 2 * p else 0
-        munmap_ok = mmap_base >= 0 and ((mmap_base | mmap_size) & (page_size - 1)) == 0
-        if not munmap_ok:
+        mapping_ok = mmap_base >= 0 and ((mmap_base | mmap_size) & (page_size - 1)) == 0
+        mem_offset = chunk.mem & (page_size - 1)
+        mem_ok = (mem_offset & (mem_offset - 1)) == 0
+        munmap_ok = mapping_ok and mem_ok
+        if not mapping_ok:
             warnings.append(f"IS_MMAPPED is set but the mapping it implies (start {mmap_base:#x}, length "
                             f"{mmap_size:#x}) is not page aligned; free() aborts with 'munmap_chunk(): invalid "
                             f"pointer'")
+        elif not mem_ok:
+            warnings.append(f"IS_MMAPPED is set but the user pointer's page offset {mem_offset:#x} is not a "
+                            f"power of two; free() aborts with 'munmap_chunk(): invalid pointer'")
     key_matches = None
     if tcache_key is not None and bk is not None:
         key_matches = bk == tcache_key

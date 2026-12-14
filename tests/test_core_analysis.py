@@ -629,3 +629,24 @@ def test_tcache_keys_never_move_a_given_version_or_a_mixed_one():
     assert ("tcache_key_mismatch", keyed["t2"]) in {(issue.kind, issue.addr) for issue in report.issues}
     newer = standard_heap(HeapParams(glibc_version=(2, 31)))  # uint16_t counts: no keyless version shares them
     assert _untrusted(newer, (2, 35)).params.glibc_version == (2, 35)
+
+
+def test_resync_scans_share_one_budget(monkeypatch):
+    # Every window fails to resynchronise until its last bytes (three valid chunks, then a bad header),
+    # so each resync is a full window scan that yields three chunks: the scans need their own budget.
+    import heap_lens.core.analysis as analysis
+    import struct
+
+    window, windows = 0x1000, 40
+    monkeypatch.setattr(analysis, "SCAN_LIMIT", window)
+    monkeypatch.setattr(analysis, "SCAN_BUDGET", 4 * window)
+    image = bytearray(window * windows)
+    for k in range(windows):
+        end = (k + 1) * window
+        for offset in (0x80, 0x60, 0x40):
+            struct.pack_into("<QQ", image, end - offset, 0, 0x21)
+        struct.pack_into("<QQ", image, end - 0x20, 0, 3)
+    base = 0x555555560000
+    report = analysis.analyze_heap(Memory.from_bytes(bytes(image), base), base)
+    assert report.walk is not None and 1 <= len(report.walk.gaps) <= 6
+    assert any("scan budget" in note for note in report.notes)

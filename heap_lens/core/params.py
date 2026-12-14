@@ -491,7 +491,13 @@ class HeapParams:
         return lo, (None if nxt is None else nxt - step)
 
     def csize2tidx(self, size: int) -> int:
-        """Small tcache bin index for a chunk size (negative for sizes below MINSIZE)."""
+        """Small tcache bin index for a chunk size (negative for sizes below MINSIZE).
+
+        glibc 2.42 and later round down (``(x - MINSIZE) / MALLOC_ALIGNMENT``);
+        earlier versions round up, which only matters for a misaligned size.
+        """
+        if self.glibc_version >= GLIBC_LARGE_TCACHE:
+            return (size - self.minsize) // self.malloc_alignment
         return (size - self.minsize + self.malloc_alignment - 1) // self.malloc_alignment
 
     def tidx2csize(self, index: int) -> int:
@@ -503,6 +509,17 @@ class HeapParams:
         """``MAX_TCACHE_SMALL_SIZE``: the largest chunk size of the small tcache bins."""
         return self.tidx2csize(TCACHE_SMALL_BINS - 1)
 
+    @property
+    def tcache_large_pivot(self) -> int:
+        """The ``MAX_TCACHE_SMALL_SIZE`` that ``large_csize2tidx`` measures bit widths against.
+
+        glibc 2.42 defines it as ``tidx2usize(63)`` (the usable size, chunk size
+        minus SIZE_SZ); glibc 2.43 changed it to ``tidx2csize(63)``.
+        """
+        if GLIBC_LARGE_TCACHE <= self.glibc_version < GLIBC_NO_FASTBINS:
+            return self.max_tcache_small_size - self.size_sz
+        return self.max_tcache_small_size
+
     def tcache_index(self, size: int, nbins: Optional[int] = None) -> Optional[int]:
         """tcache bin for a chunk ``size``, or ``None`` when no bin holds it.
 
@@ -512,12 +529,12 @@ class HeapParams:
         nbins = self.tcache_nbins if nbins is None else nbins
         if size < self.minsize:
             return None
-        if size <= self.max_tcache_small_size:
-            index = self.csize2tidx(size)
+        index = self.csize2tidx(size)
+        if index < TCACHE_SMALL_BINS:
             return index if index < nbins else None
         if nbins <= TCACHE_SMALL_BINS:
             return None
-        index = TCACHE_SMALL_BINS + size.bit_length() - self.max_tcache_small_size.bit_length()
+        index = TCACHE_SMALL_BINS + size.bit_length() - self.tcache_large_pivot.bit_length()
         return index if index < nbins else None
 
     def tcache_size_range(self, index: int) -> Tuple[int, int]:
@@ -526,8 +543,8 @@ class HeapParams:
         if index < TCACHE_SMALL_BINS:
             size = self.tidx2csize(index)
             return size, size
-        width = self.max_tcache_small_size.bit_length() + index - TCACHE_SMALL_BINS
-        lo = max(1 << (width - 1), self.max_tcache_small_size + self.malloc_alignment)
+        width = self.tcache_large_pivot.bit_length() + index - TCACHE_SMALL_BINS
+        lo = max(1 << (width - 1), self.tidx2csize(TCACHE_SMALL_BINS))
         lo = (lo + self.align_mask) & ~self.align_mask
         hi = ((1 << width) - 1) & ~self.align_mask
         return lo, hi
