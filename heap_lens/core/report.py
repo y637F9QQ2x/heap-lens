@@ -14,7 +14,7 @@ Chunks table), also for tcache bins, whose stored pointers are user pointers
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .analysis import ArenaSet, HeapReport
 from .bins import KIND_FASTBIN, KIND_LARGEBIN, KIND_SMALLBIN, KIND_TCACHE, KIND_UNSORTED, BinWalk
@@ -28,6 +28,8 @@ from .params import HeapParams, format_glibc_version, format_size_range
 __all__ = (
     "CHAIN_LEGEND",
     "DEFAULT_MAX_ISSUES",
+    "HEAPS_SHOWN",
+    "MAX_LINES_PER_ADDRESS",
     "REPORT_FORMAT",
     "STATUS_LEGEND",
     "annotations_for",
@@ -59,6 +61,12 @@ STATUS_LEGEND = (
 )
 DEFAULT_MAX_ISSUES = 2000
 """Issue rows a Markdown report shows by default (errors first); the JSON export has them all."""
+HEAPS_SHOWN = 16
+"""Heap regions the Heap row of a Markdown report lists before it only says how many more there are."""
+MAX_LINES_PER_ADDRESS = 16
+"""Comment lines :func:`annotations_for_set` keeps at one address, before a line that counts the others."""
+_CAPPED_LISTS = ("heaps", "chunks", "bins", "issues")
+"""Lists of :func:`report_to_dict` that hold at most ``max_items`` entries (for an arena set: all arenas together)."""
 
 
 def _cell(text: object) -> str:
@@ -264,7 +272,9 @@ def _report_body(report: HeapReport, *, max_chunks: int, max_chain: int, links: 
     if report.heaps:
         regions = "; ".join(
             f"{_addr(region.start, links)}" + (f"-{region.end:#x}" if region.end is not None else "")
-            + (f" ({_cell(region.source)})" if region.source else "") for region in report.heaps)
+            + (f" ({_cell(region.source)})" if region.source else "") for region in report.heaps[:HEAPS_SHOWN])
+        if len(report.heaps) > HEAPS_SHOWN:
+            regions += f"; and {len(report.heaps) - HEAPS_SHOWN} more heap region(s)"
         out.append(f"| Heap | {regions} |")
     if report.walk is not None:
         out.append(f"| Chunks walked | {len(report.chunks)} ({_cell(report.walk.detail)}) |")
@@ -373,7 +383,8 @@ def format_arena_set(arenas: ArenaSet, *, max_chunks: int = 500, max_chain: int 
                      max_issues: int = DEFAULT_MAX_ISSUES) -> str:
     """Markdown report of :func:`~.analysis.analyze_arenas`: a summary table, then one section per arena.
 
-    ``max_chunks`` and ``max_issues`` apply to each arena's section.
+    ``max_chunks`` and ``max_issues`` are shared by all arena sections: each
+    section shows at most what the sections before it left.
     """
     max_chunks = check_int("max_chunks", max_chunks, 0, 10_000_000)
     max_issues = check_int("max_issues", max_issues, 0, 10_000_000)
@@ -393,12 +404,19 @@ def format_arena_set(arenas: ArenaSet, *, max_chunks: int = 500, max_chain: int 
         out += ["", f"## Arena {addr:#x} ({report.arena_kind or 'unknown kind'})", ""]
         out += _report_body(report, max_chunks=max_chunks, max_chain=max_chain, links=links, level=2,
                             max_issues=max_issues)
+        max_chunks -= min(len(report.chunks), max_chunks)
+        max_issues -= min(len(report.issues), max_issues)
     return "\n".join(out) + "\n"
 
 
 def report_to_dict(report: HeapReport, *, max_items: int = 20_000) -> Dict[str, object]:
     """Metadata-friendly summary (lists capped at ``max_items`` entries each)."""
     max_items = check_int("max_items", max_items, 0, 10_000_000)
+    return _report_dict(report, max_items, dict.fromkeys(_CAPPED_LISTS, max_items))
+
+
+def _report_dict(report: HeapReport, max_items: int, left: Dict[str, int]) -> Dict[str, object]:
+    """:func:`report_to_dict` whose :data:`_CAPPED_LISTS` take their entries from the budgets in ``left``."""
     params = report.params
     result: Dict[str, object] = {
         "format": REPORT_FORMAT,
@@ -425,7 +443,9 @@ def report_to_dict(report: HeapReport, *, max_items: int = 20_000) -> Dict[str, 
         result["arena_kind"] = report.arena_kind or ""
         result["arena_source"] = report.arena_source
     if report.heaps:
-        result["heaps"] = [[region.start, region.end or 0, region.source] for region in report.heaps]
+        heaps = report.heaps[:left["heaps"]]
+        left["heaps"] -= len(heaps)
+        result["heaps"] = [[region.start, region.end or 0, region.source] for region in heaps]
     if report.tcache_addr is not None:
         result["tcache"] = report.tcache_addr
     if report.tcache is not None:
@@ -438,14 +458,18 @@ def report_to_dict(report: HeapReport, *, max_items: int = 20_000) -> Dict[str, 
         result["mp"] = dict(report.mp.values)
     chunks = report.chunks
     states = report.chunk_states
+    shown = chunks[:left["chunks"]]
+    left["chunks"] -= len(shown)
     result["chunk_count"] = len(chunks)
     result["chunks"] = [
         [chunk.addr, chunk.size, chunk.flag_bits, states[i] if i < len(states) else ""]
-        for i, chunk in enumerate(chunks[:max_items])
+        for i, chunk in enumerate(shown)
     ]
-    result["chunks_truncated"] = len(chunks) > max_items
+    result["chunks_truncated"] = len(chunks) > len(shown)
+    walks = report.bins[:left["bins"]]
+    left["bins"] -= len(walks)
     bins: List[Dict[str, object]] = []
-    for walk in report.bins[:max_items]:
+    for walk in walks:
         entry: Dict[str, object] = {
             "label": walk.label,
             "size_class": size_class(params, walk),
@@ -460,13 +484,21 @@ def report_to_dict(report: HeapReport, *, max_items: int = 20_000) -> Dict[str, 
             entry["expected_count"] = walk.expected_count
         bins.append(entry)
     result["bins"] = bins
-    result["issues"] = [issue.to_dict() for issue in report.issues[:max_items]]
-    result["issues_truncated"] = len(report.issues) > max_items
+    issues = report.issues[:left["issues"]]
+    left["issues"] -= len(issues)
+    result["issues"] = [issue.to_dict() for issue in issues]
+    result["issues_truncated"] = len(report.issues) > len(issues)
     return result
 
 
 def arena_set_to_dict(arenas: ArenaSet, *, max_items: int = 20_000) -> Dict[str, object]:
-    """Metadata-friendly summary of :func:`~.analysis.analyze_arenas`."""
+    """Metadata-friendly summary of :func:`~.analysis.analyze_arenas`.
+
+    The heap, chunk, free-list and issue lists of all arenas together hold
+    at most ``max_items`` entries each, taken in arena order.
+    """
+    max_items = check_int("max_items", max_items, 0, 10_000_000)
+    left = dict.fromkeys(_CAPPED_LISTS, max_items)
     return {
         "format": REPORT_FORMAT,
         "kind": "arenas",
@@ -476,7 +508,7 @@ def arena_set_to_dict(arenas: ArenaSet, *, max_items: int = 20_000) -> Dict[str,
         "ring_detail": arenas.ring_detail,
         "error_count": arenas.error_count,
         "warning_count": arenas.warning_count,
-        "arenas": [report_to_dict(report, max_items=max_items) for report in arenas.reports],
+        "arenas": [_report_dict(report, max_items, left) for report in arenas.reports],
     }
 
 
@@ -489,6 +521,16 @@ def _int(value: Any) -> Optional[int]:
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _stored_list(data: Mapping[str, Any], key: str) -> List[Any]:
+    """The well-formed entries of a stored list: 4-item rows for ``chunks``, dictionaries otherwise."""
+    value = data.get(key)
+    if not isinstance(value, list):
+        return []
+    if key == "chunks":
+        return [row for row in value if isinstance(row, list) and len(row) == 4]
+    return [item for item in value if isinstance(item, Mapping)]
 
 
 def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level: int, max_issues: int) -> List[str]:
@@ -519,8 +561,7 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
         data.get("notes"), list) else []
     if notes:
         out += ["", f"{h2} Notes", ""] + [f"- {cell(note)}" for note in notes]
-    issues = [item for item in data.get("issues", []) if isinstance(item, Mapping)] if isinstance(
-        data.get("issues"), list) else []
+    issues = _stored_list(data, "issues")
     out += ["", f"{h2} Issues ({len(issues)})", ""]
     if issues:
         out += ["| Severity | Kind | Address | Detail |", "|---|---|---|---|"]
@@ -533,8 +574,7 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
             out.append(_more_issues_row(hidden))
     else:
         out.append("No inconsistencies found.")
-    bins = [item for item in data.get("bins", []) if isinstance(item, Mapping)] if isinstance(
-        data.get("bins"), list) else []
+    bins = _stored_list(data, "bins")
     out += ["", f"{h2} Free lists ({len(bins)})", ""]
     if bins:
         out += ["| List | Size class | Entries | Status | Chain (chunk addresses) |", "|---|---|---|---|---|"]
@@ -549,8 +589,7 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
         out += ["", CHAIN_LEGEND, "", STATUS_LEGEND]
     else:
         out.append("All walked free lists are empty.")
-    chunks = [row for row in data.get("chunks", []) if isinstance(row, list) and len(row) == 4] if isinstance(
-        data.get("chunks"), list) else []
+    chunks = _stored_list(data, "chunks")
     if chunks:
         out += ["", f"{h2} Chunks ({count if count is not None else len(chunks)})", "",
                 "| Address | Size | Flags | State |", "|---|---|---|---|"]
@@ -586,10 +625,12 @@ def format_stored_report(data: object, *, max_chunks: int = 2000, links: bool = 
         out = ["# Heap Lens report: all arenas (stored)", "",
                f"{len(arenas)} arena(s); {_int(data.get('error_count')) or 0} error(s), "
                f"{_int(data.get('warning_count')) or 0} warning(s)."]
-        for item in arenas:
+        for item in arenas:  # like format_arena_set, the arena sections share max_chunks and max_issues
             addr = _int(item.get("arena"))
             out += ["", f"## Arena {addr:#x}" if addr is not None else "## Arena", ""]
             out += _stored_body(item, max_chunks=max_chunks, links=links, level=2, max_issues=max_issues)
+            max_chunks -= min(len(_stored_list(item, "chunks")), max_chunks)
+            max_issues -= min(len(_stored_list(item, "issues")), max_issues)
         return "\n".join(out) + "\n"
     out = ["# Heap Lens report (stored)", ""]
     out += _stored_body(data, max_chunks=max_chunks, links=links, level=1, max_issues=max_issues)
@@ -650,20 +691,38 @@ def annotations_for(report: HeapReport, *, max_items: int = 10_000) -> List[Tupl
     return [(addr, selected[addr]) for addr in sorted(selected)]
 
 
+def _capped_lines(lines: List[str]) -> List[str]:
+    if len(lines) <= MAX_LINES_PER_ADDRESS:
+        return lines
+    return lines[:MAX_LINES_PER_ADDRESS] + [f"... {len(lines) - MAX_LINES_PER_ADDRESS} more line(s) not shown here; "
+                                            f"see the report"]
+
+
 def annotations_for_set(arenas: ArenaSet, *, max_items: int = 10_000) -> List[Tuple[int, List[str]]]:
-    """Annotations of every arena of an :class:`~.analysis.ArenaSet`, issues first, within one budget."""
+    """Annotations of every arena of an :class:`~.analysis.ArenaSet`, issues first, within one budget.
+
+    The lines several arenas give for one address are merged without
+    repeats; at most :data:`MAX_LINES_PER_ADDRESS` of them are kept, then one
+    line that says how many more there were.
+    """
     max_items = check_int("max_items", max_items, 0, 10_000_000)
     issue_first: Dict[int, List[str]] = {}
     rest: Dict[int, List[str]] = {}
+    seen: Dict[Tuple[bool, int], Set[str]] = {}
     for report in arenas.reports:
         issue_addrs = {issue.addr for issue in report.issues}
         for addr, lines in annotations_for(report, max_items=max_items):
-            target = issue_first if addr in issue_addrs else rest
-            target.setdefault(addr, []).extend(line for line in lines if line not in target.get(addr, []))
+            first = addr in issue_addrs
+            target = (issue_first if first else rest).setdefault(addr, [])
+            known = seen.setdefault((first, addr), set())
+            for line in lines:
+                if line not in known:  # a set keeps this linear in the lines that arrive at one address
+                    known.add(line)
+                    target.append(line)
     selected = dict(list(issue_first.items())[:max_items])
     for addr, lines in rest.items():
         if len(selected) >= max_items:
             break
         if addr not in selected:
             selected[addr] = lines
-    return [(addr, selected[addr]) for addr in sorted(selected)]
+    return [(addr, _capped_lines(selected[addr])) for addr in sorted(selected)]

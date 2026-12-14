@@ -19,7 +19,8 @@
    the arena-state checks.
 
 :func:`analyze_arenas` runs it for every arena of the ``main_arena.next``
-ring, sharing the chunk and free-list budgets among the arenas.  Problems in
+ring, sharing the chunk and free-list budgets among the arenas and stopping
+once the arenas analysed hold :data:`MAX_ISSUES_PER_SET` issues.  Problems in
 the snapshot never raise; they end up in :attr:`HeapReport.issues` (at most
 :data:`MAX_ISSUES_PER_KIND` of each kind).
 """
@@ -83,7 +84,15 @@ from .chunk import (
     walk_heap,
 )
 from .errors import ParseError
-from .heaps import HeapInfo, HeapRegion, arena_heaps, heap_for_ptr, read_heap_info, thread_first_chunk
+from .heaps import (
+    DEFAULT_MAX_HEAPS,
+    HeapInfo,
+    HeapRegion,
+    arena_heaps,
+    heap_for_ptr,
+    read_heap_info,
+    thread_first_chunk,
+)
 from .mallocpar import MallocPar, read_malloc_par
 from .memory import ByteReader, PagedMemory, as_memory, check_int
 from .params import (
@@ -103,9 +112,11 @@ from .progress import Ticker, as_ticker
 __all__ = (
     "ANALYSIS_KINDS",
     "MAX_ISSUES_PER_KIND",
+    "MAX_ISSUES_PER_SET",
     "SOURCE_INFERRED",
     "SOURCE_OPTION",
     "SOURCE_VERSION",
+    "SPANS_SHOWN",
     "AnalysisOptions",
     "ArenaSet",
     "HeapReport",
@@ -145,6 +156,10 @@ CHAIN_PROOF = 3
 """Consecutive valid headers that make a scanned position trustworthy."""
 MAX_ISSUES_PER_KIND = 10_000
 """Issues of one kind a report keeps (the lowest addresses); the notes say how many more were dropped."""
+MAX_ISSUES_PER_SET = 2 * MAX_ISSUES_PER_KIND
+"""Issues :func:`analyze_arenas` collects before it leaves further arenas out (the arena reaching it is kept)."""
+SPANS_SHOWN = 16
+"""Walked heap spans a ``top_outside_heap`` detail lists before it only says how many more there are."""
 TCACHE_CANDIDATES = 8
 """Plausible ``tcache_perthread_struct`` chunks the tcache search collects: the one used and up to 7 others."""
 
@@ -704,7 +719,11 @@ def _top_issues(params: HeapParams, opts: AnalysisOptions, arena: Arena, walks: 
     elif walks and walks[-1].status == WALK_FENCEPOST:
         notes.append(f"the top chunk {top:#x} lies in another region than the walked one(s)")
     elif walks:
-        spans = ", ".join(f"{start:#x}-{end:#x}" for walk in walks for start, end in walk.segments) or "none"
+        # A crafted heap_info chain can give thousands of spans: list the first few, count the rest.
+        segments = [segment for walk in walks for segment in walk.segments]
+        spans = ", ".join(f"{start:#x}-{end:#x}" for start, end in segments[:SPANS_SHOWN]) or "none"
+        if len(segments) > SPANS_SHOWN:
+            spans += f" and {len(segments) - SPANS_SHOWN} more"
         issues.append(Issue("top_outside_heap", top,
                             f"the arena's top chunk {top:#x} lies outside the walked heap region(s) ({spans})"))
     return issues, notes
@@ -1168,7 +1187,10 @@ def analyze_heap(
     ticker.report("locating the heap")
     regions: List[HeapRegion] = []
     if kind == ARENA_THREAD and live is not None:
-        found, problems = arena_heaps(reader, params, live.addr, live.top, heap_max)
+        # Every walked region costs at least one unit of the chunk budget, so more heaps than
+        # max_chunks could never be walked: do not read (and report on) more heap_info headers.
+        found, problems = arena_heaps(reader, params, live.addr, live.top, heap_max,
+                                      max_heaps=min(DEFAULT_MAX_HEAPS, max(1, opts.max_chunks)))
         for problem_kind, addr, detail in problems:
             severity = SEVERITY_WARNING if problem_kind == "heap_info_cycle" else SEVERITY_ERROR
             issues.append(Issue(problem_kind, addr, detail, severity))
@@ -1292,7 +1314,9 @@ def analyze_heap(
             break
         walked, walk_issues, walk_notes = _walk_region(reader, params, region, top=top_addr, max_chunks=remaining,
                                                        known=known, resync=opts.resync, ticker=ticker)
-        remaining -= len(walked.chunks)
+        # A region that ends before its first chunk header still costs one unit, so that a chain of
+        # thousands of empty heap regions cannot be walked for free.
+        remaining -= max(1, len(walked.chunks))
         region_walks.append(walked)
         issues.extend(walk_issues)
         notes.extend(walk_notes)
@@ -1421,10 +1445,11 @@ def analyze_arenas(
     """Analyse every arena of the ``main_arena.next`` ring, each with its heap(s).
 
     ``max_chunks`` and ``max_chain`` of the options are budgets for the whole
-    ring: each arena gets what the arenas before it left.  When either is
-    used up, the remaining arenas are not analysed and the last report says
-    so (arenas whose ``top`` points into the same heap would otherwise walk
-    it again and again).
+    ring: each arena gets what the arenas before it left (every walked heap
+    region costs at least one chunk).  When either is used up, or the arenas
+    analysed hold :data:`MAX_ISSUES_PER_SET` issues, the remaining arenas are
+    not analysed and the last report says so (arenas whose ``top`` points
+    into the same heap would otherwise walk it again and again).
     """
     opts = AnalysisOptions() if options is None else options
     if not isinstance(opts, AnalysisOptions):
@@ -1446,12 +1471,17 @@ def analyze_arenas(
     if not ring:
         ring = (main_arena,)
     reports: List[HeapReport] = []
-    chunks_left, entries_left = opts.max_chunks, opts.max_chain
+    chunks_left, entries_left, issues_left = opts.max_chunks, opts.max_chain, MAX_ISSUES_PER_SET
     for position, addr in enumerate(ring):
-        if reports and (chunks_left <= 0 or entries_left <= 0):
-            note = (f"the chunk/free-list budget (heap_lens.maxChunks / heap_lens.maxChainLength, shared by all "
-                    f"arenas) was used up after arena {position} of {len(ring)}; the remaining arenas were not "
-                    f"analysed")
+        if reports and (chunks_left <= 0 or entries_left <= 0 or issues_left <= 0):
+            if chunks_left <= 0 or entries_left <= 0:
+                note = (f"the chunk/free-list budget (heap_lens.maxChunks / heap_lens.maxChainLength, shared by all "
+                        f"arenas) was used up after arena {position} of {len(ring)}; the remaining arenas were not "
+                        f"analysed")
+            else:
+                note = (f"the issue budget ({MAX_ISSUES_PER_SET} issues, shared by all arenas) was used up after "
+                        f"arena {position} of {len(ring)} (the arenas analysed hold {MAX_ISSUES_PER_SET - issues_left} "
+                        f"issues); the remaining arenas were not analysed")
             reports[-1] = replace(reports[-1], notes=tuple(reports[-1].notes) + (note,))
             break
         ticker.report(f"arena {position + 1} of {len(ring)} at {addr:#x}")
@@ -1459,8 +1489,9 @@ def analyze_arenas(
                                                                         max_chain=entries_left),
                               main_arena=main_arena, mp_addr=mp_addr if addr == main_arena else None,
                               global_max_fast_addr=global_max_fast_addr, discover=True, progress=ticker)
-        chunks_left -= len(report.chunks)
+        chunks_left -= max(len(report.chunks), len(report.heaps))  # an empty heap region costs one chunk
         entries_left -= sum(len(walk.entries) for walk in report.bins)
+        issues_left -= len(report.issues)
         source = "main_arena" if addr == main_arena else f"main_arena.next ring, arena {position + 1}"
         reports.append(replace(report, arena_source=source))
     return ArenaSet(main_arena=main_arena, ring=ring, ring_status=status, ring_detail=detail,

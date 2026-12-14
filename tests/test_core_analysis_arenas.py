@@ -2,18 +2,43 @@
 
 from __future__ import annotations
 
+import json
+import time
 from dataclasses import replace
 
 import pytest
 
-from heap_lens.core.analysis import AnalysisOptions, analyze_arenas, analyze_heap, main_heap_start
+from heap_lens.core.analysis import (
+    MAX_ISSUES_PER_SET,
+    SPANS_SHOWN,
+    AnalysisOptions,
+    analyze_arenas,
+    analyze_heap,
+    main_heap_start,
+)
 from heap_lens.core.arena import FASTCHUNKS_BIT, encode_malloc_state, initial_arena, layout_for
 from heap_lens.core.errors import AnalysisCancelled, ParseError
 from heap_lens.core.mallocpar import encode_malloc_par
 from heap_lens.core.memory import ByteReader, Memory, PagedMemory
 from heap_lens.core.params import HeapParams
+from heap_lens.core.report import (
+    DEFAULT_MAX_ISSUES,
+    HEAPS_SHOWN,
+    MAX_LINES_PER_ADDRESS,
+    annotations_for_set,
+    arena_set_to_dict,
+    format_arena_set,
+)
 
-from synthetic_heap import HEAP_BASE_64, HEAP_SIZE, MAIN_ARENA_64, HeapBuilder, standard_heap, thread_heaps
+from synthetic_heap import (
+    HEAP_BASE_64,
+    HEAP_SIZE,
+    MAIN_ARENA_64,
+    HeapBuilder,
+    heap_info_chain,
+    standard_heap,
+    thread_heaps,
+)
 
 MP = 0x7FFFF7E19000
 GMF = 0x7FFFF7E1F000
@@ -155,6 +180,82 @@ def test_analyze_arenas_shares_the_budgets():
     assert sum(len(walk.entries) for report in few.reports for walk in report.bins) <= 1
     assert len(few.reports) < 4
     assert any("the remaining arenas were not analysed" in note for note in few.reports[-1].notes)
+
+
+def test_analyze_arenas_bounds_a_crafted_heap_info_chain():
+    """255 thread arenas whose tops share one chain of 4096 empty heaps: work and output stay bounded.
+
+    Each such arena reports a heap_truncated and a heap_info_mismatch per heap,
+    which no per-arena cap stopped: the whole set used to reach about 2.1
+    million issues and hundreds of MiB of report, metadata and comments.
+    """
+    started = time.process_time()
+    scene = heap_info_chain()
+    result = analyze_arenas(scene.memory(), scene.main_arena)
+    reports = result.reports
+    assert len(result.ring) == 256 and result.ring_status == "ok"
+    assert 1 < len(reports) < len(result.ring)
+    per_arena = 2 * len(scene.heap_infos) + 1  # heap_truncated and heap_info_mismatch per heap, top_outside_heap
+    assert all(len(report.issues) <= per_arena for report in reports)
+    assert sum(len(report.issues) for report in reports[:-1]) < MAX_ISSUES_PER_SET
+    assert sum(len(report.issues) for report in reports) <= MAX_ISSUES_PER_SET + per_arena
+    last = reports[-1].notes[-1]
+    assert f"the issue budget ({MAX_ISSUES_PER_SET} issues, shared by all arenas) was used up after arena" in last
+    assert last.endswith("the remaining arenas were not analysed")
+    outside = [issue for report in reports for issue in report.issues if issue.kind == "top_outside_heap"]
+    assert len(outside) == len(reports) - 1
+    for issue in outside:  # the first spans, then a count
+        assert issue.detail.count(", ") == SPANS_SHOWN - 1
+        assert issue.detail.endswith(f" and {len(scene.heap_infos) - SPANS_SHOWN} more)")
+    markdown = format_arena_set(result, links=True)
+    assert len(markdown) < 2 << 20
+    rows = markdown.splitlines()
+    assert sum(1 for line in rows if line.startswith(("| error |", "| warning |"))) == DEFAULT_MAX_ISSUES
+    heap_rows = [line for line in rows if line.startswith("| Heap |")]
+    assert len(heap_rows) == len(reports) and all(line.count("; ") <= HEAPS_SHOWN for line in heap_rows)
+    assert sum(1 for line in heap_rows if line.endswith(f"; and {len(scene.heap_infos) - HEAPS_SHOWN} more heap "
+                                                         f"region(s) |")) == len(reports) - 1
+    data = arena_set_to_dict(result)
+    assert len(json.dumps(data)) < 8 << 20
+    assert sum(len(arena["issues"]) for arena in data["arenas"]) == 20_000 and data["arenas"][-1]["issues_truncated"]
+    assert sum(len(arena.get("heaps", [])) for arena in data["arenas"]) <= 20_000
+    annotations = annotations_for_set(result)
+    assert annotations and all(len(lines) <= MAX_LINES_PER_ADDRESS + 1 for _, lines in annotations)
+    assert time.process_time() - started < 30  # CPU seconds: catches an algorithmic regression, not a slow machine
+
+
+def test_empty_heap_regions_use_up_the_chunk_budget():
+    scene = heap_info_chain(arenas=3)  # one chain of 4096 heaps that end before their first chunk
+    memory = scene.memory()
+    report = analyze_heap(memory, arena_addr=scene.arenas[1], main_arena=scene.main_arena, discover=True,
+                          options=AnalysisOptions(max_chunks=10))
+    assert report.arena_kind == "thread" and report.chunks == () and len(report.heaps) == 10
+    assert [region.heap_info.addr for region in report.heaps] == scene.heap_infos[:10][::-1]  # the newest ten
+    assert any(issue.kind == "heap_info_cycle" and "stopped after 10 heaps" in issue.detail for issue in report.issues)
+    main = analyze_heap(memory, arena_addr=scene.main_arena, main_arena=scene.main_arena, discover=True)
+    budget = len(main.chunks) + 10
+    result = analyze_arenas(memory, scene.main_arena, options=AnalysisOptions(max_chunks=budget))
+    assert len(result.reports) == 2 and len(result.reports[1].heaps) == 10
+    assert ("(heap_lens.maxChunks / heap_lens.maxChainLength, shared by all arenas) was used up after arena 2 of 4"
+            in result.reports[-1].notes[-1])
+    unbounded = analyze_arenas(memory, scene.main_arena, options=AnalysisOptions(max_chunks=budget + 4096))
+    assert [len(report.heaps) for report in unbounded.reports] == [1, 4096, 10]  # every empty region costs one
+
+
+def test_arena_set_annotations_merge_and_cap_the_lines_at_one_address():
+    scene = heap_info_chain(arenas=40, heaps=2)
+    result = analyze_arenas(scene.memory(), scene.main_arena)
+    assert len(result.reports) == 41
+    newest = scene.heap_infos[0]
+    mismatches = {issue.detail for report in result.reports for issue in report.issues
+                  if issue.kind == "heap_info_mismatch" and issue.addr == newest}
+    assert len(mismatches) == 39  # every thread arena but the one the heap_info names
+    items = dict(annotations_for_set(result))
+    lines = items[newest]
+    assert len(lines) == MAX_LINES_PER_ADDRESS + 1 and len(set(lines)) == len(lines)
+    assert lines[-1] == f"... {39 - MAX_LINES_PER_ADDRESS} more line(s) not shown here; see the report"
+    first_chunk = newest + scene.params.heap_info_size  # 40 identical heap_truncated lines merge into one
+    assert len(items[first_chunk]) == 1 and items[first_chunk][0].startswith("WARNING heap_truncated:")
 
 
 def test_analyze_arenas_corrects_the_layout_once():

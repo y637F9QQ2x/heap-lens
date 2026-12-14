@@ -407,3 +407,135 @@ def thread_heaps(params: Optional[HeapParams] = None, *, heaps: int = 1, size: i
     for builder in builders:
         builder.arena = arena
     return ThreadScenario(main=main, builders=builders, arena=arena, names=names, heap_infos=infos)
+
+
+ARENAS_64 = 0x7FFFF7000000  # thread arenas of heap_info_chain(): below main_arena, above its heaps
+ARENAS_32 = 0xF7800000
+
+
+@dataclass
+class ChainScene:
+    """Thread arenas whose top chunks all lie in the newest heap of one long ``heap_info`` chain.
+
+    ``heap_fields[k]`` are the ``heap_info`` fields of the heap at
+    ``heap_infos[k]`` (newest first; ``prev`` leads to the next one) and
+    ``arena_fields[i]`` the ``top`` and ``next`` of the thread arena at
+    ``arenas[i]``; tests may change them before calling :meth:`memory`.
+    Each heap is one readable page holding its ``heap_info`` and, with
+    ``chunks``, a top chunk (newest heap) or an in-use chunk and a fencepost
+    pair (older heaps) after it.
+    """
+
+    main: Scenario
+    arenas: List[int]
+    heap_infos: List[int]
+    heap_fields: List[Dict[str, int]]
+    arena_fields: List[Dict[str, int]]
+    page: int = 0x1000
+    chunks: bool = False
+
+    def _heap_page(self, position: int, info: bytes) -> bytes:
+        params = self.params
+        if not self.chunks:
+            return info
+        page = HeapImage(self.heap_infos[position], self.page, params.ptrsize, params.endian)
+        page.buf[:len(info)] = info
+        first = page.base + params.heap_info_size
+        if position == 0:  # the newest heap holds the top chunk
+            page.chunk(first, page.end - first)
+            return page.to_bytes()
+        hdr = params.chunk_hdr_sz
+        used = (page.end - first - 2 * hdr) & ~params.align_mask
+        page.chunk(first, used, flags=NON_MAIN_ARENA)
+        page.chunk(first + used, hdr)
+        page.chunk(first + used + hdr, 0)
+        return page.to_bytes()
+
+    @property
+    def params(self) -> HeapParams:
+        return self.main.params
+
+    @property
+    def main_arena(self) -> int:
+        return self.main.arena.addr
+
+    def blobs(self) -> List[tuple]:
+        params = self.params
+        from heap_lens.core.heaps import HeapInfo, encode_heap_info
+
+        main_arena = replace(self.main.arena, next=self.arenas[0] if self.arenas else self.main.arena.addr)
+        out = [(self.main.mapping, self.main.heap.to_bytes()),
+               (main_arena.addr, encode_malloc_state(main_arena, endian=params.endian))]
+        block = bytearray(self.page * len(self.arenas))
+        for position, (addr, fields) in enumerate(zip(self.arenas, self.arena_fields)):
+            arena = replace(initial_arena(addr, params.ptrsize, glibc_version=params.glibc_version,
+                                          malloc_alignment=params.malloc_alignment, main=False,
+                                          system_mem=self.page),
+                            top=fields["top"], next=fields["next"])
+            blob = encode_malloc_state(arena, endian=params.endian)
+            block[position * self.page:position * self.page + len(blob)] = blob
+        if self.arenas:
+            out.append((self.arenas[0], bytes(block)))
+        for position, (addr, fields) in enumerate(zip(self.heap_infos, self.heap_fields)):
+            info = HeapInfo(addr=addr, ar_ptr=fields["ar_ptr"], prev=fields["prev"], size=fields["size"],
+                            mprotect_size=fields["mprotect_size"], pagesize=fields.get("pagesize"),
+                            struct_size=params.heap_info_size)
+            out.append((addr, self._heap_page(position, encode_heap_info(info, params))))
+        return out
+
+    def memory(self, *, max_bytes: int = 1 << 28) -> "PagedMemory":
+        """Demand-paged memory over :meth:`blobs` (each heap page reads as zeros after its heap_info)."""
+        from bisect import bisect_right
+
+        from heap_lens.core.memory import PagedMemory
+
+        blobs = sorted(self.blobs())
+        heap_pages = set(self.heap_infos)
+        sizes = {start: max(len(data), self.page) if start in heap_pages else len(data) for start, data in blobs}
+        starts = [start for start, _ in blobs]
+        spans = [(start, start + sizes[start]) for start in starts]
+
+        def fetch(addr: int, size: int) -> bytes:
+            index = bisect_right(starts, addr) - 1
+            if index < 0:
+                return b""
+            start, data = blobs[index]
+            offset = addr - start
+            if offset >= sizes[start]:
+                return b""
+            chunk = data[offset:offset + size]
+            return chunk + bytes(min(size, sizes[start] - offset) - len(chunk))
+
+        return PagedMemory(spans, fetch, max_bytes=max_bytes)
+
+
+def heap_info_chain(params: Optional[HeapParams] = None, *, arenas: int = 255, heaps: int = 4096,
+                    chunks: bool = False) -> ChainScene:
+    """The all-arenas worst case: ``arenas`` thread arenas in the ``main_arena.next`` ring, one chain of ``heaps``.
+
+    Every thread arena's ``top`` lies in the newest heap and every heap has
+    ``size = sizeof(heap_info) + 1``, so its region ends before its first
+    chunk header: each arena walks every heap, finds no chunk and reports a
+    ``heap_truncated`` and a ``heap_info_mismatch`` (``ar_ptr`` names the
+    first thread arena) for each, plus a ``top_outside_heap`` that lists
+    the walked spans.  With ``chunks`` the heaps hold chunks instead (see
+    :class:`ChainScene`), their ``size`` is the page and the tops point at
+    the top chunk.
+    """
+    params = params or HeapParams()
+    main = standard_heap(params)
+    heap_max = params.default_heap_max_size
+    newest = HEAP_64 if params.ptrsize == 8 else HEAP_32
+    base = ARENAS_64 if params.ptrsize == 8 else ARENAS_32
+    page = 0x1000
+    infos = [newest - index * heap_max for index in range(heaps)]
+    addrs = [base + index * page for index in range(arenas)]
+    size = page if chunks else params.heap_info_size + 1
+    top = (infos[0] + (params.heap_info_size if chunks else 0x100)) if infos else 0
+    heap_fields = [{"ar_ptr": addrs[0] if addrs else 0, "prev": infos[index + 1] if index + 1 < heaps else 0,
+                    "size": size, "mprotect_size": size, "pagesize": 4096 if params.heap_info_has_pagesize else 0}
+                   for index in range(heaps)]
+    arena_fields = [{"top": top, "next": addrs[index + 1] if index + 1 < arenas else main.arena.addr}
+                    for index in range(arenas)]
+    return ChainScene(main=main, arenas=addrs, heap_infos=infos, heap_fields=heap_fields, arena_fields=arena_fields,
+                      page=page, chunks=chunks)

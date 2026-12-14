@@ -81,9 +81,11 @@ message box as well as in the log.
   and the kinds of the issues at its address.
 - Addresses are links: clicking one navigates the view there.
 - The Markdown report lists at most 2000 issues (errors first) and 2000
-  chunks (500 per arena for Analyze All Arenas); Export Last Report as JSON
-  writes them all. An analysis keeps at most 10 000 issues of one kind (the
-  lowest addresses) and its notes say how many more were dropped.
+  chunks (500 for Analyze All Arenas; there both limits are shared by all
+  arenas); Export Last Report as JSON writes them all. An analysis keeps at
+  most 10 000 issues of one kind (the lowest addresses) and its notes say how
+  many more were dropped. Analyze All Arenas stops once the arenas it
+  analysed hold 20 000 issues, and the last arena's notes say so.
 - The report is stored as view metadata (`heap_lens.report`); a stored report
   that cannot be read, or that a newer Heap Lens wrote, is ignored. Comments
   start with `[heap-lens]` (for example `chunk size=0x20 flags=PREV_INUSE
@@ -117,7 +119,7 @@ message box as well as in the log.
 | `heap_lens.maxComments` | `10000` | Maximum number of addresses annotated per analysis: issue addresses first, then chunk headers in address order. |
 | `heap_lens.tagIssues` | on | Add a **Heap Lens issue** tag at every annotated address with an issue (within `heap_lens.maxComments`). |
 | `heap_lens.applyTypes` | off | Define `malloc_state`, `tcache_perthread_struct`, `heap_info`, `malloc_par`, `malloc_chunk` and `tcache_entry` for the detected layout and apply them at the arena, tcache, `heap_info` headers and `mp_`. Types the view already has under these names (for example from libc debug information) are reused and never changed. The types Heap Lens defined itself are redefined when the layout changes (for example after the glibc version was corrected), and Clear Annotations removes them together with the applied data variables. |
-| `heap_lens.maxChunks` | `100000` | Stop the chunk walk after this many chunks. The limit applies per command: Analyze All Arenas shares it among all arenas and stops when it is used up. |
+| `heap_lens.maxChunks` | `100000` | Stop the chunk walk after this many chunks. A walked heap region counts as at least one chunk, so a thread arena follows at most this many `heap_info` headers (and never more than 4096). The limit applies per command: Analyze All Arenas shares it among all arenas and stops when it is used up. |
 | `heap_lens.maxChainLength` | `100000` | Stop walking the free lists after this many entries in total (all tcache bins, fastbins and bins of one arena together); lists left over are not walked and the report says how many. Analyze All Arenas shares the limit among all arenas. |
 | `heap_lens.maxReadBytes` | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
 

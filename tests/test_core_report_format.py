@@ -29,7 +29,18 @@ from heap_lens.core.report import (
 )
 from heap_lens.core.safe_linking import protect_ptr
 
-from synthetic_heap import standard_heap, thread_heaps
+from synthetic_heap import heap_info_chain, standard_heap, thread_heaps
+
+
+def section_rows(text, title):
+    """Table rows of every ``### <title> (...)`` section of a Markdown report (not headers or "more" rows)."""
+    rows, inside = 0, False
+    for line in text.splitlines():
+        if line.startswith("#"):
+            inside = line.startswith(f"### {title} (")
+        elif inside and line.startswith("| ") and not line.startswith(("| Address |", "| Severity |", "| ... |")):
+            rows += 1
+    return rows
 
 
 def clean():
@@ -221,6 +232,33 @@ def test_arena_set_rendering_and_annotations():
     assert format_arena_set(arenas, max_chunks=0).count("| ... |") >= 1
     with pytest.raises(ParseError):
         format_arena_set(arenas, max_chunks=-1)
+
+
+def test_arena_set_limits_are_shared_by_all_arenas():
+    scene = heap_info_chain(arenas=3, heaps=4, chunks=True)  # main arena + 3 thread arenas with 4 heaps each
+    arenas = analyze_arenas(scene.memory(), scene.main_arena)
+    chunks = [len(report.chunks) for report in arenas.reports]
+    issues = [len(report.issues) for report in arenas.reports]
+    assert len(chunks) == 4 and min(chunks) > 5 and issues[:2] == [0, 0] and min(issues[2:]) >= 4
+    everything = format_arena_set(arenas)  # within the default limits every row is shown, as before
+    assert section_rows(everything, "Chunks") == sum(chunks) and section_rows(everything, "Issues") == sum(issues)
+    assert "more chunk(s) not shown" not in everything and "more issue(s) not shown" not in everything
+    for render in (format_arena_set, format_stored_report):
+        source = arenas if render is format_arena_set else json.loads(json.dumps(arena_set_to_dict(arenas)))
+        text = render(source, max_chunks=chunks[0] + 2, max_issues=issues[2] + 1)
+        assert section_rows(text, "Chunks") == chunks[0] + 2 and section_rows(text, "Issues") == issues[2] + 1
+        assert text.count("more chunk(s) not shown") == 3 and text.count("more issue(s) not shown") == 1
+    data = arena_set_to_dict(arenas, max_items=chunks[0] + 2)
+    assert [len(item["chunks"]) for item in data["arenas"]] == [chunks[0], 2, 0, 0]
+    assert [item["chunks_truncated"] for item in data["arenas"]] == [False, True, True, True]
+    assert [item["chunk_count"] for item in data["arenas"]] == chunks
+    small = arena_set_to_dict(arenas, max_items=5)
+    for key in ("heaps", "chunks", "bins", "issues"):
+        assert sum(len(item.get(key, [])) for item in small["arenas"]) <= 5, key
+    assert [len(item["issues"]) for item in small["arenas"]] == [0, 0, min(5, issues[2]), max(0, 5 - issues[2])]
+    assert arena_set_to_dict(arenas, max_items=20_000) == arena_set_to_dict(arenas)
+    with pytest.raises(ParseError):
+        arena_set_to_dict(arenas, max_items=-1)
 
 
 def test_arena_set_annotations_put_issues_first():
