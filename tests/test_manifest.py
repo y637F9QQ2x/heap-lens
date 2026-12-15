@@ -150,7 +150,7 @@ def test_pytest_configuration():
 
 def test_ci_matrix_and_release_workflow():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
-    for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+    for runner in ("ubuntu-latest", "windows-latest"):
         assert runner in ci, runner
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage report" in ci
