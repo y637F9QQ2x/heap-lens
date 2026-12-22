@@ -102,7 +102,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from heap_lens import __version__
 
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
     assert VERSION_RE.match(manifest["version"])
     assert f'version = "{manifest["version"]}"' in _read("pyproject.toml")  # [project].version is a version spot
 
@@ -152,6 +152,9 @@ def test_ci_matrix_and_release_workflow():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     for runner in ("ubuntu-latest", "windows-latest"):
         assert runner in ci, runner
+    # macOS runners are scarce: a cancelled macOS job fails the whole run, so the matrix stays on two OSes
+    assert "macos" not in ci.lower()
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage report" in ci
     assert "Vector35/plugin_actions@v1" in _read(os.path.join(".github", "workflows", "release.yml"))

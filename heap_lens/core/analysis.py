@@ -653,8 +653,13 @@ def _walk_region(
         walk = walk_heap(reader, params, start, end=region.end, top=top, max_chunks=remaining, progress=ticker)
         walks.append(walk)
         remaining -= len(walk.chunks)
-        if not resync or remaining <= 0 or walk.status not in (WALK_INVALID_SIZE, WALK_MISALIGNED, WALK_OVERFLOW,
-                                                               WALK_TRUNCATED):
+        resyncable = walk.status in (WALK_INVALID_SIZE, WALK_MISALIGNED, WALK_OVERFLOW, WALK_TRUNCATED)
+        if resync and resyncable and remaining <= 0:
+            detail = (f"the chunk budget heap_lens.maxChunks was used up at {walk.stop_addr:#x}; the walk did not "
+                      f"resynchronise past the stop there ({walk.detail}), so the rest of the region was not walked")
+            notes.append(detail)
+            issues.append(Issue("chunk_limit", walk.stop_addr, detail, SEVERITY_WARNING))
+        if not resync or remaining <= 0 or not resyncable:
             break
         bounds = reader.memory.region_bounds(start)
         limit = region.end if region.end is not None else (bounds[1] if bounds else walk.stop_addr)
@@ -1373,6 +1378,16 @@ def _analyze_heap(
         more_issues, more_notes = _region_issues(walked, region, bool(walked.gaps))
         issues.extend(more_issues)
         notes.extend(more_notes)
+    unwalked = len(regions) - len(region_walks)
+    if unwalked > 0:
+        # A walk can end at a fencepost (or another stop) with exactly the budget used, so the
+        # regions after it would be dropped without the chunk_limit issue a WALK_LIMIT stop gives.
+        notes.append(f"the chunk budget heap_lens.maxChunks ({opts.max_chunks}) was used up; at least {unwalked} "
+                     f"heap region(s) were not walked")
+        if not any(issue.kind == "chunk_limit" for issue in issues):
+            issues.append(Issue("chunk_limit", regions[len(region_walks)].start,
+                                f"the chunk budget heap_lens.maxChunks ({opts.max_chunks}) was used up; at least "
+                                f"{unwalked} heap region(s) were not walked", SEVERITY_WARNING))
     walk: Optional[HeapWalk] = None
     if region_walks:
         walk = region_walks[0] if len(region_walks) == 1 else merge_walks(region_walks)

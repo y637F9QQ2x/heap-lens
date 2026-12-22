@@ -244,6 +244,16 @@ def test_readme_documents_every_command_and_setting():
         assert f"`{kind}`" in readme, kind
 
 
+def test_readme_settings_table_shows_every_title():
+    from heap_lens import plugin
+
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        readme = handle.read()
+    assert "| Setting | Title | Default | Meaning |" in readme
+    for key, properties in plugin.SETTINGS:
+        assert f"| `{key}` | {properties['title']} |" in readme, key
+
+
 def _readme():
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         return handle.read()

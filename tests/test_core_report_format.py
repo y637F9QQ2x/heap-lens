@@ -337,3 +337,60 @@ def test_stored_report_caps_notes_free_lists_and_text():
     text = format_stored_report(sections)
     assert text.count("- note") == 200 and "100 more note(s) not shown" in text
     assert "1000 more free list(s) not shown" in text
+
+
+def test_export_marks_capped_heaps_free_lists_and_entries():
+    scene = heap_info_chain(arenas=3, heaps=4, chunks=True)
+    arenas = analyze_arenas(scene.memory(), scene.main_arena)
+    heaps = [len(report.heaps) for report in arenas.reports]
+    bins = [len(report.bins) for report in arenas.reports]
+    # the thread arenas of this scene hold no free chunks, so the free lists to cut are the main arena's
+    assert min(heaps[1:]) == 4 and bins[0] >= 1
+    full = arena_set_to_dict(arenas)
+    for item, heap_total, bin_total in zip(full["arenas"], heaps, bins):
+        assert item["bins_count"] == bin_total and item["bins_truncated"] is False
+        if heap_total:
+            assert item["heap_count"] == heap_total and item["heaps_truncated"] is False
+        assert all(entry["entries_truncated"] is False for entry in item["bins"])
+    budget = heaps[0] + 2
+    small = arena_set_to_dict(arenas, max_items=budget)
+    later = small["arenas"][-1]
+    assert later["heaps"] == [] and later["heap_count"] == heaps[-1] and later["heaps_truncated"] is True
+    # the stored report says what was cut instead of "All walked free lists are empty."
+    text = format_stored_report(json.loads(json.dumps(small)))
+    sections = text.split("\n## Arena")
+    assert len(sections) == len(bins) + 1
+    last = sections[-1]
+    assert f"| Heap regions | {heaps[-1]} (at least {heaps[-1]} not stored in this report) |" in last
+    left = budget  # the free-list budget is shared by the arenas in arena order
+    for item, section, bin_total in zip(small["arenas"], sections[1:], bins):
+        shown = min(bin_total, left)
+        left -= shown
+        assert len(item["bins"]) == shown and item["bins_count"] == bin_total
+        assert item["bins_truncated"] is (bin_total > shown)
+        if bin_total > shown:
+            assert "All walked free lists are empty." not in section
+            assert f"at least {bin_total - shown} more free list(s) not stored in this report" in section
+            assert f"## Free lists ({bin_total})" in section
+        elif bin_total == 0:
+            assert "All walked free lists are empty." in section
+    if sum(bins) > budget:
+        assert any(item["bins_truncated"] for item in small["arenas"])
+    assert "not stored in this report" not in format_stored_report(json.loads(json.dumps(full)))
+
+
+def test_export_marks_a_free_list_cut_short():
+    scenario = standard_heap()
+    report = analyze_heap(scenario.memory(), scenario.base, arena_addr=scenario.arena.addr)
+    walk = next(walk for walk in report.bins if len(walk.chunk_addrs) >= 2)
+    data = report_to_dict(report, max_items=1)
+    entry = next(item for item in data["bins"] if item["label"] == walk.label) if any(
+        item["label"] == walk.label for item in data["bins"]) else None
+    whole = report_to_dict(report, max_items=100)
+    stored = next(item for item in whole["bins"] if item["label"] == walk.label)
+    assert stored["entries_truncated"] is False and stored["entries"] == list(walk.chunk_addrs)
+    if entry is not None:
+        assert entry["entries_truncated"] is True and len(entry["entries"]) == 1
+        assert entry["count"] == len(walk.entries)
+        text = format_stored_report(json.loads(json.dumps(data)))
+        assert f"(+{len(walk.chunk_addrs) - 1})" in text

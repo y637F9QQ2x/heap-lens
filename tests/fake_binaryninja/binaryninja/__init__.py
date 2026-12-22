@@ -692,6 +692,7 @@ class BinaryView:
         self.undo_log: List[str] = []
         self.reports: List[Tuple[str, str, str]] = []
         self.reads: List[Tuple[int, int]] = []
+        self.searches: List[Tuple[int, int]] = []
         self.file = FileMetadata(filename)
         self._tag_types: Dict[str, TagType] = {}
         self._tags: Dict[int, List[Tag]] = {}
@@ -782,6 +783,30 @@ class BinaryView:
             if found >= 0 and (best is None or region_start + found < best):
                 best = region_start + found
         return best
+
+    def find_all_data(self, start: int, end: int, data: bytes, flags: Any = None, progress_func: Any = None,
+                      match_callback: Any = None) -> Any:
+        """Every match that lies wholly in ``[start, end)``, lowest first, like Binary Ninja 6.0.
+
+        Built on :meth:`find_next_data`, so a test that replaces that method
+        on an instance changes both.  ``match_callback`` returning ``False``
+        or ``progress_func`` returning a false value stops the search.
+        """
+        self.searches.append((start, end))
+        matches = []
+        position = start
+        while position < end:
+            if progress_func is not None and not progress_func(position - start, end - start):
+                return False
+            found = self.find_next_data(position, data)
+            if found is None or found < position or found + len(data) > end:
+                break
+            if match_callback is None:
+                matches.append((found, bytes(data)))
+            elif match_callback(found, bytes(data)) is False:
+                return True
+            position = found + 1
+        return matches if match_callback is None else True
 
     def get_segment_at(self, addr: int) -> Optional[Segment]:
         for segment in self.segments:

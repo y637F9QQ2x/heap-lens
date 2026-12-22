@@ -119,6 +119,8 @@ SIGNATURES = [
     ("architecture.py", "Architecture", "name", None),
     ("architecture.py", "Architecture", "endianness", None),
     ("binaryview.py", "BinaryView", "find_next_data", ["start", "data"]),
+    ("binaryview.py", "BinaryView", "find_all_data",
+     ["start", "end", "data", "flags", "progress_func", "match_callback"]),
     ("binaryview.py", "BinaryView", "create_tag_type", ["name", "icon"]),
     ("binaryview.py", "BinaryView", "get_tag_type", ["name"]),
     ("binaryview.py", "BinaryView", "add_tag", ["addr", "tag_type_name", "data", "user"]),

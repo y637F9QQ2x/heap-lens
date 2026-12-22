@@ -650,3 +650,19 @@ def test_resync_scans_share_one_budget(monkeypatch):
     report = analysis.analyze_heap(Memory.from_bytes(bytes(image), base), base)
     assert report.walk is not None and 1 <= len(report.walk.gaps) <= 6
     assert any("scan budget" in note for note in report.notes)
+
+
+def test_chunk_budget_used_up_at_a_corrupted_header_is_reported():
+    scenario = standard_heap()
+    used1 = scenario["used1"]
+    scenario.heap.put(used1 + 8, 0x39)  # misaligned size: the walk would resynchronise
+    position = [chunk.addr for chunk in run(standard_heap()).chunks].index(used1)
+    report = run(scenario, max_chunks=position + 1)  # the corrupted chunk is the last one the budget allows
+    assert report.walk.status == "misaligned_size" and len(report.chunks) == position + 1
+    limit = issue_at(report, "chunk_limit", used1)
+    assert limit and limit[0].severity == "warning" and "heap_lens.maxChunks" in limit[0].detail
+    assert "did not resynchronise" in limit[0].detail
+    assert any("did not resynchronise" in note for note in report.notes)
+    assert not issue_at(report, "corrupted_region", used1)
+    # with budget left the walk resynchronises as before and reports no budget stop
+    assert "chunk_limit" not in kinds(run(scenario))

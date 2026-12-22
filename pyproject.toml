@@ -1,7 +1,7 @@
 # Heap Lens is a Binary Ninja plugin, not an installable Python distribution.
 [project]
 name = "heap-lens"
-version = "1.0.3"
+version = "1.0.4"
 description = "glibc heap analyzer: chunks, arenas, tcache, free lists and corruption checks"
 readme = "README.md"
 requires-python = ">=3.10"

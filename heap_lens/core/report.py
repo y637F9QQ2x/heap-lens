@@ -452,6 +452,8 @@ def _report_dict(report: HeapReport, max_items: int, left: Dict[str, int]) -> Di
         heaps = report.heaps[:left["heaps"]]
         left["heaps"] -= len(heaps)
         result["heaps"] = [[region.start, region.end or 0, region.source] for region in heaps]
+        result["heap_count"] = len(report.heaps)
+        result["heaps_truncated"] = len(report.heaps) > len(heaps)
     if report.tcache_addr is not None:
         result["tcache"] = report.tcache_addr
     if report.tcache is not None:
@@ -482,6 +484,7 @@ def _report_dict(report: HeapReport, max_items: int, left: Dict[str, int]) -> Di
             "status": walk.status,
             "count": len(walk.entries),
             "entries": list(walk.chunk_addrs[:max_items]),
+            "entries_truncated": len(walk.chunk_addrs) > max_items,
         }
         if walk.count_field is not None:
             entry["count_field"] = walk.count_field
@@ -490,6 +493,8 @@ def _report_dict(report: HeapReport, max_items: int, left: Dict[str, int]) -> Di
             entry["expected_count"] = walk.expected_count
         bins.append(entry)
     result["bins"] = bins
+    result["bins_count"] = len(report.bins)
+    result["bins_truncated"] = len(report.bins) > len(walks)
     issues = report.issues[:left["issues"]]
     left["issues"] -= len(issues)
     result["issues"] = [issue.to_dict() for issue in issues]
@@ -569,6 +574,11 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
     count = _int(data.get("chunk_count"))
     if count is not None:
         out.append(f"| Chunks walked | {count}{f' ({cell(detail)})' if detail else ''} |")
+    heap_count = _int(data.get("heap_count"))
+    if data.get("heaps_truncated") is True and heap_count is not None:
+        stored_heaps = data.get("heaps")
+        hidden_heaps = max(0, heap_count - (len(stored_heaps) if isinstance(stored_heaps, list) else 0))
+        out.append(f"| Heap regions | {heap_count} (at least {hidden_heaps} not stored in this report) |")
     errors, warnings = _int(data.get("error_count")) or 0, _int(data.get("warning_count")) or 0
     out.append(f"| Issues | {errors} error(s), {warnings} warning(s) |")
     notes = _stored_notes(data)
@@ -590,19 +600,26 @@ def _stored_body(data: Mapping[str, Any], *, max_chunks: int, links: bool, level
     else:
         out.append("No inconsistencies found.")
     bins = _stored_list(data, "bins")
-    out += ["", f"{h2} Free lists ({len(bins)})", ""]
-    if bins:
+    bins_count = _int(data.get("bins_count"))
+    hidden_bins = max(0, bins_count - len(bins)) if data.get("bins_truncated") is True and bins_count is not None else 0
+    out += ["", f"{h2} Free lists ({len(bins) + hidden_bins})", ""]
+    if bins or hidden_bins:
         out += ["| List | Size class | Entries | Status | Chain (chunk addresses) |", "|---|---|---|---|---|"]
         for item in bins[:max_lists]:
             entries = [value for value in item.get("entries", []) if _int(value) is not None] if isinstance(
                 item.get("entries"), list) else []
             chain = " -> ".join(_addr(value, links) for value in entries[:16])
-            if len(entries) > 16:
-                chain += f" -> ... (+{len(entries) - 16})"
+            more = len(entries) - 16 if len(entries) > 16 else 0
+            if item.get("entries_truncated") is True:
+                more = max(more, (_int(item.get("count")) or 0) - min(len(entries), 16))
+            if more:
+                chain += f" -> ... (+{more})"
             out.append(f"| {cell(_text(item.get('label')))} | {cell(_text(item.get('size_class')))} | "
                        f"{_int(item.get('count')) or 0} | {cell(_text(item.get('status')))} | {_cell(chain or '(empty)')} |")
         if len(bins) > max_lists:
             out.append(f"| ... | | | | {len(bins) - max_lists} more free list(s) not shown |")
+        if hidden_bins:
+            out.append(f"| ... | | | | at least {hidden_bins} more free list(s) not stored in this report |")
         out += ["", CHAIN_LEGEND, "", STATUS_LEGEND]
     else:
         out.append("All walked free lists are empty.")

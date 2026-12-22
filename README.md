@@ -104,24 +104,24 @@ message box as well as in the log.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `heap_lens.glibcVersion` | `auto` | glibc version of the target (`2.17` to `2.44`). `auto` reads it from the libc banner or a `libc-2.NN.so` file name in the view: a banner in a read-only segment (libc's own data) is used at once, version strings in writable memory only when they all agree; without a usable one it starts from 2.35 and lets the malloc_state layout check and the tcache chunk size correct it. Set it per view (resource scope). An invalid stored value is reported in the report's notes. |
-| `heap_lens.safeLinking` | `auto` | `auto` infers from the free lists (falling back to the version), `on` always demangles, `off` never does. |
-| `heap_lens.mallocAlignment` | `0` | `MALLOC_ALIGNMENT` in bytes; 0 means glibc's default: 16 on 32-bit x86 and 32-bit PowerPC with glibc 2.26 or newer and on RV32, otherwise twice the pointer size. |
-| `heap_lens.arenaAddress` | empty | Address of the arena to use (hex or decimal). Resource or project scope only, so it never leaks into other views. |
-| `heap_lens.mpAddress` | empty | Address of `mp_` when the view has no `mp_` symbol (resource or project scope). |
-| `heap_lens.pageSize` | `4096` | Page size of the target (16 KiB or 64 KiB on some aarch64 and ppc64 kernels); the top chunk must end on a page boundary. |
-| `heap_lens.heapMaxSize` | `0` | `HEAP_MAX_SIZE` of thread heaps; 0 means 64 MiB on 64-bit and 1 MiB on 32-bit targets. |
-| `heap_lens.tcacheBins` | `0` | Bins of `tcache_perthread_struct` for patched builds; 0 means 64 before glibc 2.42 and 76 since. |
-| `heap_lens.tcacheCount` | `0` | Most entries per tcache bin (the `glibc.malloc.tcache_count` tunable); 0 reads `mp_.tcache_count`, else uses glibc's default (7, or 16 from 2.43). |
-| `heap_lens.annotate` | on | Add `[heap-lens]` comments for chunks and issues. With the defaults every walked chunk header gets one, up to `heap_lens.maxComments`. |
-| `heap_lens.maxComments` | `10000` | Maximum number of addresses annotated per analysis: issue addresses first, then chunk headers in address order. |
-| `heap_lens.tagIssues` | on | Add a **Heap Lens issue** tag at every annotated address with an issue (within `heap_lens.maxComments`). |
-| `heap_lens.applyTypes` | off | Define `malloc_state`, `tcache_perthread_struct`, `heap_info`, `malloc_par`, `malloc_chunk` and `tcache_entry` for the detected layout and apply them at the arena, tcache, `heap_info` headers and `mp_`. Types the view already has under these names (for example from libc debug information) are reused and never changed. The types Heap Lens defined itself are redefined when the layout changes (for example after the glibc version was corrected), and Clear Annotations removes them together with the applied data variables. |
-| `heap_lens.maxChunks` | `100000` | Stop the chunk walk after this many chunks. A walked heap region counts as at least one chunk, so a thread arena follows at most this many `heap_info` headers (and never more than 4096). The limit applies per command: Analyze All Arenas shares it among all arenas and stops when it is used up. |
-| `heap_lens.maxChainLength` | `100000` | Stop walking the free lists after this many entries in total (all tcache bins, fastbins and bins of one arena together); lists left over are not walked and the report says how many. Analyze All Arenas shares the limit among all arenas. |
-| `heap_lens.maxReadBytes` | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `heap_lens.glibcVersion` | glibc version | `auto` | glibc version of the target (`2.17` to `2.44`). `auto` reads it from the libc banner or a `libc-2.NN.so` file name in the view: a banner in a read-only segment (libc's own data) is used at once, version strings in writable memory only when they all agree; without a usable one it starts from 2.35 and lets the malloc_state layout check and the tcache chunk size correct it. Set it per view (resource scope). An invalid stored value is reported in the report's notes. |
+| `heap_lens.safeLinking` | Safe-linking | `auto` | `auto` infers from the free lists (falling back to the version), `on` always demangles, `off` never does. |
+| `heap_lens.mallocAlignment` | MALLOC_ALIGNMENT | `0` | `MALLOC_ALIGNMENT` in bytes; 0 means glibc's default: 16 on 32-bit x86 and 32-bit PowerPC with glibc 2.26 or newer and on RV32, otherwise twice the pointer size. |
+| `heap_lens.arenaAddress` | Arena address | empty | Address of the arena to use (hex or decimal). Resource or project scope only, so it never leaks into other views. |
+| `heap_lens.mpAddress` | mp_ address | empty | Address of `mp_` when the view has no `mp_` symbol (resource or project scope). |
+| `heap_lens.pageSize` | Page size | `4096` | Page size of the target (16 KiB or 64 KiB on some aarch64 and ppc64 kernels); the top chunk must end on a page boundary. |
+| `heap_lens.heapMaxSize` | HEAP_MAX_SIZE | `0` | `HEAP_MAX_SIZE` of thread heaps; 0 means 64 MiB on 64-bit and 1 MiB on 32-bit targets. |
+| `heap_lens.tcacheBins` | tcache bins | `0` | Bins of `tcache_perthread_struct` for patched builds; 0 means 64 before glibc 2.42 and 76 since. |
+| `heap_lens.tcacheCount` | tcache count | `0` | Most entries per tcache bin (the `glibc.malloc.tcache_count` tunable); 0 reads `mp_.tcache_count`, else uses glibc's default (7, or 16 from 2.43). |
+| `heap_lens.annotate` | Annotate chunks | on | Add `[heap-lens]` comments for chunks and issues. With the defaults every walked chunk header gets one, up to `heap_lens.maxComments`. |
+| `heap_lens.maxComments` | Maximum comments | `10000` | Maximum number of addresses annotated per analysis: issue addresses first, then chunk headers in address order. |
+| `heap_lens.tagIssues` | Tag issues | on | Add a **Heap Lens issue** tag at every annotated address with an issue (within `heap_lens.maxComments`). |
+| `heap_lens.applyTypes` | Apply structure types | off | Define `malloc_state`, `tcache_perthread_struct`, `heap_info`, `malloc_par`, `malloc_chunk` and `tcache_entry` for the detected layout and apply them at the arena, tcache, `heap_info` headers and `mp_`. Types the view already has under these names (for example from libc debug information) are reused and never changed. The types Heap Lens defined itself are redefined when the layout changes (for example after the glibc version was corrected), and Clear Annotations removes them together with the applied data variables. |
+| `heap_lens.maxChunks` | Maximum chunks | `100000` | Stop the chunk walk after this many chunks. A walked heap region counts as at least one chunk, so a thread arena follows at most this many `heap_info` headers (and never more than 4096). The limit applies per command: Analyze All Arenas shares it among all arenas and stops when it is used up. |
+| `heap_lens.maxChainLength` | Maximum free-list length | `100000` | Stop walking the free lists after this many entries in total (all tcache bins, fastbins and bins of one arena together); lists left over are not walked and the report says how many. Analyze All Arenas shares the limit among all arenas. |
+| `heap_lens.maxReadBytes` | Maximum bytes read | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
 
 Release 1.0.0 named these settings `heaplens.<name>` and kept its view
 metadata under `heaplens.*`. Nothing is lost on upgrade: values saved under
@@ -302,6 +302,7 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 | Variable | Purpose |
 |---|---|
 | `BN_INSTALL_DIR` | The Binary Ninja installation `tests/test_api_conformance.py` compares the API stub with. Without it the usual install directories are tried; the test is skipped when none is found (always on CI). |
+| `HEAP_LENS_PERF` | Set to any value to also check the CPU and wall-clock budgets of the scaling tests (off by default: shared CI runners under coverage are several times slower). The tests do their work and functional checks either way. |
 
 The tests generate every heap they use (`tests/synthetic_heap.py` and
 `tests/scene_heaps.py`); `tests/PROVENANCE.md` describes the test data.

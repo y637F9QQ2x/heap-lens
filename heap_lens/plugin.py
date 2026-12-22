@@ -368,11 +368,17 @@ class HeapTask(binaryninja.BackgroundTaskThread):
                                        tcache_addr=self.tcache_addr, options=options, max_bytes=max_bytes,
                                        main_arena=self.main_arena, discover=self.discover, progress=self._on_progress)
 
+    def _check_cancel(self, stage: str) -> None:
+        """``check_cancel`` for :func:`~.bn_adapter.annotate`: shows ``stage``, raises on Cancel."""
+        if not self._on_progress(stage):
+            raise AnalysisCancelled(f"cancelled during: {stage}")
+
     def run(self) -> None:
+        stored = False
         try:
             bv = self.bv
             self._on_progress("reading settings and the glibc version")
-            options = bn_adapter.options_from_settings(bv)
+            options = bn_adapter.options_from_settings(bv, progress=self._on_progress)
             notes = tuple(self.extra_notes)
             if self.find_arena:
                 notes += self._locate_arena(options)
@@ -390,12 +396,14 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             self.report = result
             self.progress = f"{TITLE}: saving results..."
             bn_adapter.store_report(bv, result)
+            stored = True
             _remember(bv, result)
             if bn_adapter.setting("heap_lens.annotate", "bool", True, bv):
                 limit = min(max(bn_adapter.setting("heap_lens.maxComments", "int", 10_000, bv), 0), 1_000_000)
                 tags = bn_adapter.setting("heap_lens.tagIssues", "bool", True, bv)
                 self.annotated = bn_adapter.annotate(bv, result, max_comments=limit, tags=tags,
-                                                     keep_previous=partial).annotated
+                                                     keep_previous=partial,
+                                                     check_cancel=self._check_cancel).annotated
             if bn_adapter.setting("heap_lens.applyTypes", "bool", False, bv):
                 bn_adapter.apply_types(bv, result)
             markdown, plain, summary = _render(result)
@@ -405,7 +413,11 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             self.was_cancelled = True
             self.report = None
             self.progress = f"{TITLE}: cancelled"
-            binaryninja.log_warn(f"{TITLE}: {self.title}: cancelled; nothing was stored or annotated")
+            if stored:
+                binaryninja.log_warn(f"{TITLE}: {self.title}: cancelled while annotating; the report was stored, "
+                                     f"the partial annotation was undone")
+            else:
+                binaryninja.log_warn(f"{TITLE}: {self.title}: cancelled; nothing was stored or annotated")
         except ParseError as exc:
             self.error = str(exc)
             _message(f"{self.title}: {exc}", error=True)
@@ -618,8 +630,12 @@ def _show_chunk(bv: Any, addr: int, *, user_pointer: bool) -> _CommandTask:
     _prepare(bv)
 
     def work(task: _CommandTask) -> str:
+        def progress(stage: str) -> bool:
+            task.check_cancel(stage)
+            return True
+
         task.check_cancel("reading the chunk")
-        view, params = bn_adapter.inspect_chunk_at(bv, addr, user_pointer=user_pointer)
+        view, params = bn_adapter.inspect_chunk_at(bv, addr, user_pointer=user_pointer, progress=progress)
         text = format_chunk_view(view, params, links=True)
         chunk = view.chunk
         binaryninja.log_info(f"{TITLE}: chunk {chunk.addr:#x} size {chunk.size:#x} flags {chunk.flag_text()}"

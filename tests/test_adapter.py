@@ -960,3 +960,84 @@ def test_trim_oldest_tolerates_entries_removed_by_another_thread():
     bn_adapter.trim_oldest(store, 8)
     assert len(store) <= 8 and 11 in store
     bn_adapter.trim_oldest({}, 0)
+
+
+# --- bounded view searches and cancellable annotation ----------------------------------
+
+
+def test_view_search_runs_in_bounded_windows(settings_registered, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "HIT_WINDOW", 0x100)
+    marker = b"HLMARK01"
+    data = bytearray(0x1000)
+    # one hit at the very start, one across each of two window boundaries, one at the very end
+    spots = [0x0, 0x100 - 3, 0x300 - 7, 0x1000 - len(marker)]
+    for spot in spots:
+        data[spot:spot + len(marker)] = marker
+    bv = bn.BinaryView(bytes(data), start=0x4000)
+    assert list(bn_adapter._hits(bv, marker, limit=32)) == [0x4000 + spot for spot in spots]
+    # every C-level search covers at most one window plus the marker overlap
+    assert bv.searches and all(end - start <= 0x100 + len(marker) - 1 for start, end in bv.searches)
+    assert len(bv.searches) == 0x1000 // 0x100
+    assert list(bn_adapter._hits(bv, marker, limit=2)) == [0x4000, 0x40FD]
+    skipped = list(bn_adapter._hits(bv, marker, limit=32, skip=(0x4000 + 0x100 - 3, 0x4000 + 0x400)))
+    assert skipped == [0x4000, 0x4000 + 0x1000 - len(marker)]
+    # gaps between segments are never searched
+    sparse = bn.BinaryView()
+    sparse.add_segment(0x10000, bytes(0x80) + marker + bytes(0x10))
+    sparse.add_segment(0x7FFF0000, marker + bytes(0x40))
+    assert list(bn_adapter._hits(sparse, marker)) == [0x10080, 0x7FFF0000]
+    assert all(0x10000 <= start and end <= 0x10098 or 0x7FFF0000 <= start for start, end in sparse.searches)
+
+
+def test_view_search_polls_cancel_between_windows(settings_registered, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "HIT_WINDOW", 0x100)
+    bv = bn.BinaryView(bytes(0x10000), start=0)
+    stages = []
+
+    def progress(stage):
+        stages.append(stage)
+        return len(stages) < 4
+
+    with pytest.raises(AnalysisCancelled):
+        list(bn_adapter._hits(bv, b"absent marker", progress=progress, stage="looking"))
+    assert len(stages) == 4 and len(bv.searches) == 3 and stages[0].startswith("looking")
+    banner = b"GNU C Library (GNU libc) stable release version 2.31.\n"
+    view = bn.BinaryView(bytes(0x1000) + banner, start=0)
+    with pytest.raises(AnalysisCancelled):
+        bn_adapter.detect_glibc_version(view, progress=lambda stage: False)
+    seen = []
+    assert bn_adapter.detect_glibc_version(view, progress=lambda stage: seen.append(stage) or True)[0] == (2, 31)
+    assert seen and all("libc banner" in stage for stage in seen)
+    options = bn_adapter.options_from_settings(view, progress=lambda stage: True)
+    assert options.glibc_version == (2, 31) and options.trust_version
+    with pytest.raises(AnalysisCancelled):
+        bn_adapter.options_from_settings(view, progress=lambda stage: False)
+
+
+def test_view_search_survives_a_failing_windowed_search(settings_registered):
+    class Broken(bn.BinaryView):
+        def find_all_data(self, start, end, data, flags=None, progress_func=None, match_callback=None):
+            raise RuntimeError("search failed")
+
+    assert list(bn_adapter._hits(Broken(b"GNU C Library", start=0), b"GNU")) == []
+
+
+def test_annotate_polls_cancel_and_reverts(settings_registered, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "CANCEL_POLL", 2)
+    scenario, bv = scenario_view()
+    report = bn_adapter.analyze_view(bv, heap_start=scenario.base)
+    assert len(report.chunks) > 6
+    polls = []
+
+    def check_cancel(stage):
+        polls.append(stage)
+        if len(polls) == 3:
+            raise AnalysisCancelled("cancelled")
+
+    with pytest.raises(AnalysisCancelled):
+        bn_adapter.annotate(bv, report, check_cancel=check_cancel)
+    assert polls[0].startswith("writing comments (0 of") and polls[2].startswith("writing comments (4 of")
+    assert bv.undo_log[-1] == "revert"
+    assert bn_adapter.METADATA_ANNOTATED not in bv.metadata  # the annotation record is left as it was
+    done = bn_adapter.annotate(bv, report, check_cancel=lambda stage: None)
+    assert done.annotated > 0 and bv.undo_log[-1] == "commit"

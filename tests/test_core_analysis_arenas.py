@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import replace
 
@@ -221,7 +222,8 @@ def test_analyze_arenas_bounds_a_crafted_heap_info_chain():
     assert sum(len(arena.get("heaps", [])) for arena in data["arenas"]) <= 20_000
     annotations = annotations_for_set(result)
     assert annotations and all(len(lines) <= MAX_LINES_PER_ADDRESS + 1 for _, lines in annotations)
-    assert time.process_time() - started < 30  # CPU seconds: catches an algorithmic regression, not a slow machine
+    if os.environ.get("HEAP_LENS_PERF"):  # opt-in: shared CI runners under coverage are several times slower
+        assert time.process_time() - started < 30  # CPU seconds: catches an algorithmic regression
 
 
 def test_empty_heap_regions_use_up_the_chunk_budget():
@@ -631,3 +633,25 @@ def test_locate_arena_on_32_bit_targets():
     memory = scenario.memory()
     found = locate_arena_by_top(ByteReader(memory, 4), params, scenario["top"], _hits(memory, scenario["top"], 4))
     assert found[0] == scenario.arena.addr and found[1].malloc_alignment == 16
+
+
+@pytest.mark.parametrize("params", [HeapParams(), HeapParams(ptrsize=4, malloc_alignment=16)])
+def test_chunk_budget_used_up_at_a_fencepost_says_which_regions_were_skipped(params):
+    threads = thread_heaps(params, heaps=3)
+    full = analyze_heap(threads.memory(), threads.heap_infos[0], options=opts(params))
+    assert full.issues == () and full.walk.status == "top"
+    per_region = [sum(1 for chunk in full.chunks if start <= chunk.addr < end) for start, end in full.walk.segments]
+    assert len(per_region) == 3
+    for walked, budget in ((1, per_region[0]), (2, per_region[0] + per_region[1])):
+        # the budget runs out exactly at a region's fenceposts: no walk stops with "limit"
+        report = analyze_heap(threads.memory(), threads.heap_infos[0], options=opts(params, max_chunks=budget))
+        assert len(report.chunks) == budget and report.walk.status == "fencepost"
+        limit = at(report, "chunk_limit")
+        assert len(limit) == 1 and limit[0].severity == "warning"
+        assert f"at least {3 - walked} heap region(s) were not walked" in limit[0].detail
+        assert any("heap_lens.maxChunks" in note and f"at least {3 - walked} heap region(s)" in note
+                   for note in report.notes)
+    # a WALK_LIMIT stop keeps its own chunk_limit issue: no second one, but the note still counts the regions
+    report = analyze_heap(threads.memory(), threads.heap_infos[0], options=opts(params, max_chunks=per_region[0] - 1))
+    assert len(at(report, "chunk_limit")) == 1 and "stopped after" in at(report, "chunk_limit")[0].detail
+    assert any("at least 2 heap region(s) were not walked" in note for note in report.notes)

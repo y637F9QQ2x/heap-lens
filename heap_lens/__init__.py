@@ -1,3 +1,3 @@
 """Heap Lens: glibc ptmalloc heap analyzer for Binary Ninja."""
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"

@@ -127,6 +127,8 @@ ARENA_SYMBOLS = ("main_arena",)
 MP_SYMBOLS = ("mp_",)
 GLOBAL_MAX_FAST_SYMBOLS = ("global_max_fast",)
 MAX_VERSION_HITS = 8
+HIT_WINDOW = 8 << 20
+"""Bytes one ``find_all_data`` call searches, so that Cancel is polled between short C-level searches."""
 SUPPORTED_GLIBC = tuple(f"2.{minor}" for minor in range(17, 45))
 DETECTION_CACHE_LIMIT = 16
 SETTING_VERSION_SOURCE = "setting heap_lens.glibcVersion"
@@ -337,13 +339,85 @@ def _clamp(value: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, value))
 
 
+def _search_spans(bv: Any, start: int, end: int) -> List[Tuple[int, int]]:
+    """The readable parts of ``[start, end)``, adjacent segments merged, lowest first."""
+    try:
+        spans = sorted(readable_spans(bv))
+    except Exception:  # an unreadable segment list: search the whole view range
+        spans = [(start, end)]
+    merged: List[Tuple[int, int]] = []
+    for lo, hi in spans:
+        lo, hi = max(lo, start), min(hi, end)
+        if lo >= hi:
+            continue
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _windowed_hits(bv: Any, finder: Callable[..., Any], marker: bytes, *, limit: int,
+                   skip: Optional[Tuple[int, int]], ticker: Any, stage: str) -> Iterator[int]:
+    """:func:`_hits` with ``find_all_data``: one bounded search per :data:`HIT_WINDOW` bytes.
+
+    A window searches ``[position, stop + len(marker) - 1)`` and keeps the
+    matches that start in ``[position, stop)``, so a match across a window
+    boundary is found once.  ``ticker`` is told the progress before every
+    window and raises :class:`~.core.errors.AnalysisCancelled` on Cancel.
+    """
+    start = int(getattr(bv, "start", 0) or 0)
+    end = int(getattr(bv, "end", 0) or 0)
+    overlap = len(marker) - 1
+    count = searched = 0
+    for span_start, span_end in _search_spans(bv, start, end):
+        position = span_start
+        while position < span_end and count < limit:
+            if skip is not None and skip[0] <= position < skip[1]:
+                position = skip[1]
+                continue
+            stop = min(position + HIT_WINDOW, span_end)
+            if skip is not None and position < skip[0] < stop:
+                stop = skip[0]
+            ticker.report(f"{stage} ({searched >> 20} MiB searched)")
+            found: List[int] = []
+            want = limit - count
+            low = position
+
+            def on_match(addr: Any, _data: Any, low: int = low, stop: int = stop, found: List[int] = found,
+                         want: int = want) -> bool:
+                if isinstance(addr, int) and not isinstance(addr, bool) and low <= addr < stop:
+                    found.append(addr)
+                return len(found) < want
+
+            try:
+                finder(position, min(stop + overlap, span_end), marker, match_callback=on_match)
+            except Exception:  # a failed search simply finds nothing
+                return
+            for addr in sorted(set(found))[:want]:
+                yield addr
+                count += 1
+            searched += stop - position
+            position = stop
+
+
 def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS,
-          skip: Optional[Tuple[int, int]] = None) -> Iterator[int]:
+          skip: Optional[Tuple[int, int]] = None, progress: Optional[Callable[[str], object]] = None,
+          stage: str = "searching the view") -> Iterator[int]:
     """Addresses of ``marker`` in the view, lowest first, at most ``limit``.
 
     Hits inside ``skip`` (``[start, end)``) are passed over without counting
-    toward ``limit``: the search continues at ``skip``'s end.
+    toward ``limit``: the search continues at ``skip``'s end.  With
+    ``find_all_data`` (Binary Ninja) the view is searched in bounded windows
+    and ``progress`` (told the stage, a false result cancels) is polled
+    between them; ``find_next_data``, which scans to the end of the view in
+    one call, is used only by objects without it.
     """
+    ticker = as_ticker(progress)
+    finder_all = getattr(bv, "find_all_data", None)
+    if callable(finder_all):
+        yield from _windowed_hits(bv, finder_all, marker, limit=limit, skip=skip, ticker=ticker, stage=stage)
+        return
     finder = getattr(bv, "find_next_data", None)
     if not callable(finder):
         return
@@ -351,6 +425,7 @@ def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS,
     end = int(getattr(bv, "end", 0) or 0)
     count = 0
     while count < limit:
+        ticker.report(stage)
         try:
             found = finder(position, marker)
         except Exception:  # a failed search simply finds nothing
@@ -374,7 +449,8 @@ def _read_only_segment(bv: Any, addr: int) -> bool:
     return segment is not None and not getattr(segment, "writable", True)
 
 
-def detect_glibc_version(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
+def detect_glibc_version(bv: Any, *, progress: Optional[Callable[[str], object]] = None
+                         ) -> Optional[Tuple[Tuple[int, int], str]]:
     """glibc version announced in the view (libc banner, else a ``libc-2.NN.so`` file name).
 
     A version string in a read-only segment (libc's ``.rodata``) is used at
@@ -382,13 +458,15 @@ def detect_glibc_version(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
     without segments are used only when they all name the same version;
     otherwise the version is not trusted (``None``, with a warning) and the
     analysis corrects its default from the data.  File names are searched
-    only when no banner names a version.
+    only when no banner names a version.  ``progress`` is polled while the
+    view is searched; when it returns a false value
+    :class:`~.core.errors.AnalysisCancelled` is raised.
     """
     has_segments = bool(list(getattr(bv, "segments", None) or []))
     for marker, parse, what in ((BANNER_MARKER, version_from_banner, "libc banner"),
                                 (LIBC_PATH_MARKER, version_from_path, "libc file name")):
         collected: List[Tuple[Tuple[int, int], int]] = []
-        for addr in _hits(bv, marker):
+        for addr in _hits(bv, marker, progress=progress, stage=f"searching the view for the {what}"):
             try:
                 data = bytes(bv.read(addr, 256) or b"")
             except Exception:
@@ -431,7 +509,8 @@ def _view_extent(bv: Any) -> Tuple[int, int, int]:
     return number(getattr(bv, "start", 0)), number(getattr(bv, "end", 0)), segments
 
 
-def detect_glibc_version_cached(bv: Any) -> Optional[Tuple[Tuple[int, int], str]]:
+def detect_glibc_version_cached(bv: Any, *, progress: Optional[Callable[[str], object]] = None
+                                ) -> Optional[Tuple[Tuple[int, int], str]]:
     """:func:`detect_glibc_version`, searched once per view session (for the interactive chunk view).
 
     The search runs again when the view's mapped extent (start, end or
@@ -444,7 +523,7 @@ def detect_glibc_version_cached(bv: Any) -> Optional[Tuple[Tuple[int, int], str]
     cached = _DETECTED.get(key) if key is not None else None
     if cached is not None and cached[0] == extent:
         return cached[1]
-    found = detect_glibc_version(bv)
+    found = detect_glibc_version(bv, progress=progress) if progress is not None else detect_glibc_version(bv)
     if key is not None:
         _DETECTED.pop(key, None)  # re-inserted last: the newest entry is evicted last
         _DETECTED[key] = (extent, found)
@@ -457,13 +536,14 @@ def options_from_settings(
     settings: Any = None,
     *,
     detect: bool = True,
-    detector: Optional[Callable[[Any], Optional[Tuple[Tuple[int, int], str]]]] = None,
+    detector: Optional[Callable[..., Optional[Tuple[Tuple[int, int], str]]]] = None,
+    progress: Optional[Callable[[str], object]] = None,
 ) -> AnalysisOptions:
     """Build :class:`~.core.analysis.AnalysisOptions` from the view and the ``heap_lens.*`` settings.
 
     With ``detect`` and ``heap_lens.glibcVersion`` ``auto`` the version is
     searched for in the view with ``detector`` (default
-    :func:`detect_glibc_version`).
+    :func:`detect_glibc_version`), which polls ``progress`` when it is given.
     """
     ptrsize = view_pointer_size(bv)
     endian = view_endianness(bv)
@@ -483,7 +563,8 @@ def options_from_settings(
             binaryninja.log_warn(f"Heap Lens: {message}")
             notes.append(message)
     if not trust and detect:
-        found = (detector or detect_glibc_version)(bv)
+        search = detector or detect_glibc_version
+        found = search(bv, progress=progress) if progress is not None else search(bv)
         if found is not None:
             version, where = found
             trust, source = True, where
@@ -723,10 +804,12 @@ def find_arena_for_heap(bv: Any, heap_start: int, options: Optional[AnalysisOpti
         top = walk.chunks[-1].addr
         bounds = memory.region_bounds(start)
         pattern = top.to_bytes(params.ptrsize, params.endian)
-        ticker.report(f"looking for the arena: searching the view for the top chunk pointer {top:#x}")
+        stage = f"looking for the arena: searching the view for the top chunk pointer {top:#x}"
+        ticker.report(stage)
         hits = []
         # copies of the pointer inside the heap itself (stale or sprayed) must not use up the hit limit
-        for count, hit in enumerate(_hits(bv, pattern, limit=MAX_TOP_HITS, skip=bounds), 1):
+        for count, hit in enumerate(_hits(bv, pattern, limit=MAX_TOP_HITS, skip=bounds, progress=ticker,
+                                          stage=stage), 1):
             ticker.report(f"looking for the arena: {count} place(s) hold {top:#x}")
             if bounds is None or not bounds[0] <= hit < bounds[1]:
                 hits.append(hit)
@@ -845,7 +928,8 @@ def setting_changed_since(opts: AnalysisOptions, layout: StoredLayout) -> bool:
     return not (source == SETTING_VERSION_SOURCE and version == opts.glibc_version)
 
 
-def chunk_view_options(bv: Any, settings: Any = None, *, stored: Any = _NOT_LOADED) -> Tuple[AnalysisOptions, str]:
+def chunk_view_options(bv: Any, settings: Any = None, *, stored: Any = _NOT_LOADED,
+                       progress: Optional[Callable[[str], object]] = None) -> Tuple[AnalysisOptions, str]:
     """Options for the chunk view and a description of where its layout came from.
 
     The layout of the last stored analysis (its detected or corrected glibc
@@ -853,7 +937,8 @@ def chunk_view_options(bv: Any, settings: Any = None, *, stored: Any = _NOT_LOAD
     reused, unless ``heap_lens.glibcVersion`` was set to another version
     after that analysis.  Without one, the ``heap_lens.glibcVersion`` setting
     or the version string in the view (searched once per session) decides.
-    ``stored`` is the stored report when the caller already loaded it.
+    ``stored`` is the stored report when the caller already loaded it;
+    ``progress`` is polled while the view is searched.
     """
     opts = options_from_settings(bv, settings, detect=False)
     layout = stored_layout(bv, opts.ptrsize, opts.endian, load_report(bv) if stored is _NOT_LOADED else stored)
@@ -869,12 +954,13 @@ def chunk_view_options(bv: Any, settings: Any = None, *, stored: Any = _NOT_LOAD
         detail = f"; the analysis took the version from {layout.source}" if layout.source else ""
         return opts, f"glibc version, MALLOC_ALIGNMENT and safe-linking of the last analysis{detail}"
     if not opts.trust_version:
-        opts = options_from_settings(bv, settings, detector=detect_glibc_version_cached)
+        opts = options_from_settings(bv, settings, detector=detect_glibc_version_cached, progress=progress)
     return opts, f"glibc version: {opts.version_source}; no analysis is stored for this view"
 
 
 def inspect_chunk_at(bv: Any, addr: int, *, user_pointer: bool = False,
-                     options: Optional[AnalysisOptions] = None) -> Tuple[ChunkView, HeapParams]:
+                     options: Optional[AnalysisOptions] = None,
+                     progress: Optional[Callable[[str], object]] = None) -> Tuple[ChunkView, HeapParams]:
     """:func:`~.core.chunkview.inspect_chunk` on the view.
 
     Without ``options`` the layout comes from :func:`chunk_view_options`:
@@ -885,7 +971,7 @@ def inspect_chunk_at(bv: Any, addr: int, *, user_pointer: bool = False,
     if options is not None:
         opts, source = options, options.version_source
     else:
-        opts, source = chunk_view_options(bv, stored=stored)
+        opts, source = chunk_view_options(bv, stored=stored, progress=progress)
     params = opts.params
     reader = ByteReader(view_memory(bv, max_bytes=1 << 20), params.ptrsize, params.endian)
     view = inspect_chunk(reader, params, addr, user_pointer=user_pointer, safe_linking=opts.safe_linking,
@@ -1188,7 +1274,7 @@ def _tag_texts(bv: Any, addr: int) -> List[str]:
 
 
 def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool = True,
-             keep_previous: bool = False) -> AnnotateResult:
+             keep_previous: bool = False, check_cancel: Optional[Callable[[str], None]] = None) -> AnnotateResult:
     """Attach marked comments (and issue tags) for chunks and issues, in one undo action.
 
     Existing user comments are kept.  Normally Heap Lens lines from an
@@ -1198,6 +1284,10 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
     and issue texts are added next to the ones already there.  Issue tags
     share the ``max_comments`` budget: they go to the annotated addresses
     with issues, which come first in it.
+
+    ``check_cancel(stage)`` is called every :data:`CANCEL_POLL` addresses; when
+    it raises, the undo action reverts what was already written and the
+    annotation records are left as they were.
     """
     limit = max(0, int(max_comments))
     if isinstance(result, ArenaSet):
@@ -1212,15 +1302,21 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
     stale_tags = [] if keep_previous else sorted(previous_tags - set(issue_lines))
     removed = tagged = 0
     with _undo_group(bv):
-        for addr in stale:
+        for position, addr in enumerate(stale):
+            if check_cancel is not None and position % CANCEL_POLL == 0:
+                check_cancel("removing the comments of the earlier run")
             current = bv.get_comment_at(addr) or ""
             remaining = "\n".join(_strip_marked(current))
             if remaining != current:
                 bv.set_comment_at(addr, remaining)
                 removed += 1
-        for addr in stale_tags:
+        for position, addr in enumerate(stale_tags):
+            if check_cancel is not None and position % CANCEL_POLL == 0:
+                check_cancel("removing the issue tags of the earlier run")
             _remove_tags(bv, addr)
-        for addr, lines in items:
+        for position, (addr, lines) in enumerate(items):
+            if check_cancel is not None and position % CANCEL_POLL == 0:
+                check_cancel(f"writing comments ({position} of {len(items)})")
             marked = [f"{COMMENT_MARKER} {line}" for line in lines]
             if keep_previous:
                 kept = (bv.get_comment_at(addr) or "").splitlines()
@@ -1235,12 +1331,16 @@ def annotate(bv: Any, result: Result, *, max_comments: int = 10_000, tags: bool 
             try:
                 if bv.get_tag_type(TAG_TYPE) is None:
                     bv.create_tag_type(TAG_TYPE, TAG_ICON)
-                for addr, lines in sorted(issue_lines.items()):
+                for position, (addr, lines) in enumerate(sorted(issue_lines.items())):
+                    if check_cancel is not None and position % CANCEL_POLL == 0:
+                        check_cancel("adding the issue tags")
                     texts = _tag_texts(bv, addr) if keep_previous and addr in previous_tags else []
                     texts.extend(line for line in lines if not any(line in text for text in texts))
                     _remove_tags(bv, addr)
                     bv.add_tag(addr, TAG_TYPE, "; ".join(texts), True)
                     tagged += 1
+            except AnalysisCancelled:
+                raise
             except Exception as exc:  # tags are a convenience; comments are already written
                 binaryninja.log_warn(f"Heap Lens: could not add issue tags: {exc}")
     annotated = wanted | previous if keep_previous else wanted

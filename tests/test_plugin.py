@@ -488,6 +488,57 @@ def test_cancel_after_the_analysis(settings_registered, monkeypatch):
     assert task.was_cancelled and task.report is None and bv.reports == []
 
 
+def test_cancel_while_annotating(settings_registered, monkeypatch):
+    scenario, bv = scenario_view()
+    original = plugin.HeapTask._on_progress
+
+    def spy(self, stage):
+        if stage.startswith("writing comments"):
+            self.cancelled = True
+        return original(self, stage)
+
+    monkeypatch.setattr(plugin.HeapTask, "_on_progress", spy)
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task.was_cancelled and task.annotated == 0 and bv.undo_log[-1] == "revert"
+    assert bn_adapter.load_report(bv) is not None  # stored before the annotation started
+    assert any(level == "warn" and "cancelled while annotating" in text and "undone" in text
+               for level, text in bn.LOG)
+
+
+def test_analysis_task_polls_cancel_during_the_version_search(settings_registered, monkeypatch):
+    scenario, bv = scenario_view()
+    stages = []
+    original = plugin.HeapTask._on_progress
+
+    def spy(self, stage):
+        stages.append(stage)
+        if stage.startswith("searching the view"):
+            self.cancelled = True
+        return original(self, stage)
+
+    monkeypatch.setattr(plugin.HeapTask, "_on_progress", spy)
+    task = plugin.analyze_heap_command(bv, scenario.base)
+    assert task.was_cancelled and task.report is None and bv.reports == []
+    assert any(stage.startswith("searching the view for the libc banner") for stage in stages)
+
+
+def test_chunk_view_polls_cancel_during_the_version_search(settings_registered, monkeypatch):
+    scenario, bv = scenario_view()
+    stages = []
+    original = plugin._CommandTask.check_cancel
+
+    def spy(self, stage):
+        stages.append(stage)
+        if stage.startswith("searching the view"):
+            self.cancelled = True
+        return original(self, stage)
+
+    monkeypatch.setattr(plugin._CommandTask, "check_cancel", spy)
+    task = plugin.show_chunk_command(bv, scenario["t1"])
+    assert task.was_cancelled and task.result is None and bv.reports == []
+    assert any(stage.startswith("searching the view for the libc banner") for stage in stages)
+
+
 def test_read_budget_setting(settings_registered):
     settings_registered.set_integer("heap_lens.maxReadBytes", 0x1000)
     scenario, bv = scenario_view()
