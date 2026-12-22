@@ -88,6 +88,7 @@ __all__ = [
     "read_chunk",
     "read_memory",
     "readable_span",
+    "report_meta",
     "resolve_arena_address",
     "setting",
     "setting_changed_since",
@@ -100,6 +101,7 @@ __all__ = [
     "view_endianness",
     "view_memory",
     "view_pointer_size",
+    "write_report_meta",
 ]
 
 COMMENT_MARKER = "[heap-lens]"
@@ -116,6 +118,15 @@ METADATA_TAGGED = "heap_lens.tagged"
 METADATA_TYPED = "heap_lens.typed"
 METADATA_TYPEDEFS = "heap_lens.typedefs"
 """``{"version": 1, "types": {type name: C source}}``: the structure types Heap Lens itself defined."""
+METADATA_REPORT_META = "heap_lens.report_meta"
+"""``{"version": 1, "format": n, "heap_wide": bool}``: a small hint about the stored report.
+
+Written next to every report :func:`store_report` saves, so the main thread
+and each inspection need not convert the whole report.  It is only a hint:
+a missing or unreadable one (views saved by an older Heap Lens) falls back
+to the report itself, and a hint that the report walked no heap is checked
+against the report, so a stale hint never loses a heap-wide report.
+"""
 METADATA_KEYS = (METADATA_REPORT, METADATA_INSPECTION, METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED,
                  METADATA_TYPEDEFS)
 ADDRESS_KEYS = (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED)
@@ -1488,6 +1499,7 @@ def clear_annotations(bv: Any, check_cancel: Optional[Callable[[str], None]] = N
             type_names += 1
     for key in (METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED, METADATA_TYPEDEFS):
         _remove(bv, key)
+    _drop(bv, METADATA_REPORT_META)  # only a hint: the next reader rebuilds it from the stored report
     return ClearResult(comments, tags, types, type_names)
 
 
@@ -1512,13 +1524,52 @@ def _tcache_key(reports: Sequence[HeapReport]) -> Optional[int]:
     return None
 
 
-def has_heap_wide_report(bv: Any) -> bool:
-    """True when the stored report walked a heap (an all-arenas report, or one with chunks)."""
+def _is_heap_wide(stored: Dict[str, Any]) -> bool:
+    chunks = _plain_int(stored.get("chunk_count"))
+    return stored.get("kind") == "arenas" or (chunks is not None and chunks > 0)
+
+
+def write_report_meta(bv: Any, stored: Dict[str, Any]) -> None:
+    """Store the :data:`METADATA_REPORT_META` hint for the report ``stored`` (a failure only loses the hint)."""
+    meta = {"version": STATE_VERSION, "format": REPORT_FORMAT, "heap_wide": _is_heap_wide(stored)}
+    try:
+        bv.store_metadata(METADATA_REPORT_META, meta)
+    except Exception as exc:
+        binaryninja.log_warn(f"Heap Lens: could not store the {METADATA_REPORT_META} metadata: {exc!r}")
+
+
+def report_meta(bv: Any) -> Optional[Dict[str, Any]]:
+    """The :data:`METADATA_REPORT_META` hint, or ``None`` when it is missing, unreadable or of another version."""
+    try:
+        meta = bv.query_metadata(METADATA_REPORT_META)
+    except KeyError:
+        return None
+    except Exception as exc:
+        binaryninja.log_warn(f"Heap Lens: ignoring unreadable {METADATA_REPORT_META} metadata: {exc!r}")
+        return None
+    if (not isinstance(meta, dict) or _plain_int(meta.get("version")) != STATE_VERSION
+            or _plain_int(meta.get("format")) != REPORT_FORMAT or not isinstance(meta.get("heap_wide"), bool)):
+        return None
+    return meta
+
+
+def has_heap_wide_report(bv: Any, *, use_hint: bool = False) -> bool:
+    """True when the stored report walked a heap (an all-arenas report, or one with chunks).
+
+    With ``use_hint`` a :data:`METADATA_REPORT_META` hint that says so is
+    trusted without converting the stored report; any other answer is read
+    from the report itself, and the hint is then rewritten to match it.
+    """
+    if use_hint:
+        meta = report_meta(bv)
+        if meta is not None and meta["heap_wide"]:
+            return True
     stored = load_report(bv)
     if stored is None:
         return False
-    chunks = _plain_int(stored.get("chunk_count"))
-    return stored.get("kind") == "arenas" or (chunks is not None and chunks > 0)
+    if use_hint:
+        write_report_meta(bv, stored)
+    return _is_heap_wide(stored)
 
 
 def store_report(bv: Any, result: Result) -> bool:
@@ -1527,13 +1578,15 @@ def store_report(bv: Any, result: Result) -> bool:
     A result that walked no heap (:func:`is_partial`) does not replace a
     stored heap-wide report: it is saved as ``heap_lens.inspection`` next to
     it, and ``True`` is returned.  Any other result replaces the report and
-    drops an earlier inspection (``False``).
+    drops an earlier inspection (``False``).  The :data:`METADATA_REPORT_META`
+    hint is written with every report.
     """
     data = result_to_dict(result)
-    if is_partial(result) and has_heap_wide_report(bv):
+    if is_partial(result) and has_heap_wide_report(bv, use_hint=True):
         _store(bv, METADATA_INSPECTION, data)
         return True
     _store(bv, METADATA_REPORT, data)
+    write_report_meta(bv, data)
     _remove(bv, METADATA_INSPECTION)
     return False
 

@@ -315,6 +315,27 @@ def test_mp_and_global_max_fast_problems():
     assert any("global_max_fast at 0x20 could not be read" in note for note in missing.notes)
 
 
+def test_mp_mmapped_counts_are_stated_in_the_notes():
+    scenario = standard_heap()
+    params = scenario.params
+    base = {"sbrk_base": scenario.mapping, "tcache_bins": 64, "tcache_count": 7}
+
+    def notes_for(values):
+        memory = Memory([(scenario.mapping, scenario.heap.to_bytes()),
+                         (scenario.arena.addr, scenario.builder.arena_bytes()),
+                         (MP, encode_malloc_par(dict(base, **values), params))])
+        report = analyze_heap(memory, scenario.base, arena_addr=scenario.arena.addr, mp_addr=MP)
+        assert report.mp is not None and report.issues == ()
+        return [note for note in report.notes if "mmapped chunk(s)" in note]
+
+    assert notes_for({}) == []  # mp_ counts none: nothing went unchecked
+    stated = notes_for({"n_mmaps": 3, "max_n_mmaps": 3, "mmapped_mem": 0x63000, "max_mmapped_mem": 0x63000})
+    assert stated == ["mp_ reports 3 mmapped chunk(s) (0x63000 bytes); Heap Lens does not enumerate or check "
+                      "mmapped chunks (use Show Chunk on one to decode it)"]
+    only_bytes = notes_for({"mmapped_mem": 0x1000, "max_mmapped_mem": 0x1000})
+    assert only_bytes and only_bytes[0].startswith("mp_ reports 0 mmapped chunk(s) (0x1000 bytes)")
+
+
 # --- tcache layouts ----------------------------------------------------------------------
 
 

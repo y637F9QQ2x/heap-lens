@@ -84,6 +84,21 @@ def test_type_api_and_platforms(manifest):
     assert all(isinstance(text, str) and text for text in manifest["installinstructions"].values())
 
 
+INSTALL_TEXT = "Install via the Extension Manager (Plugins > Manage Extensions)."
+
+
+def test_install_instructions_text(manifest):
+    assert manifest["installinstructions"] == {platform: INSTALL_TEXT for platform in ("Darwin", "Linux", "Windows")}
+
+
+def test_plugin_json_is_canonically_formatted():
+    with open(os.path.join(ROOT, "plugin.json"), "rb") as handle:
+        raw = handle.read()
+    assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    text = raw.decode("utf-8")
+    assert text == json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n"
+
+
 def test_descriptions(manifest):
     assert manifest["description"] == "glibc heap analyzer: chunks, arenas, tcache, free lists and corruption checks"
     assert 0 < len(manifest["description"]) <= 80

@@ -29,8 +29,15 @@ Each command that works on an address expects a particular one:
 | Show Chunk for User Pointer Here | A pointer `malloc()` returned (header + 2 * pointer size). | `0x5555555592b0` |
 
 Worked example with a core dump: open the core in Binary Ninja, find the
-`[heap]` segment in the segment list (its start is the first chunk), select
-that address and run **Analyze Heap Starting Here**. If the view has a
+start of the `[heap]` mapping (its start is the first chunk), select that
+address and run **Analyze Heap Starting Here**. An ELF core names only
+file-backed mappings (its `NT_FILE` note), so the anonymous `[heap]` mapping
+may carry no name in the view (not verified in Binary Ninja): it is usually
+the writable segment that follows the executable's own data segments, and
+`/proc/<pid>/maps` of the live process (or `info proc mappings` in gdb) shows
+its start (**Analyze Main Heap** finds the main heap from the arena instead,
+asking for `main_arena` when no setting or symbol gives it). For **Analyze
+Heap Starting Here**, if the view has a
 `main_arena` symbol (debug symbols for libc), it is used. Without one, Heap
 Lens walks the heap to its top chunk, searches the view for the pointer to it
 and checks whether the place it is stored is the `top` field of a
@@ -256,7 +263,19 @@ that returns a false value raises `AnalysisCancelled`.
   arithmetic with their pointer size, byte order and `MALLOC_ALIGNMENT`, and
   are covered by smaller synthetic tests.
 - Mmapped chunks are not enumerated, because no list references them; Show
-  Chunk decodes one when selected.
+  Chunk decodes one when selected. When `mp_` was read, the report's notes
+  give the number of mmapped chunks and bytes it counts, so it is clear what
+  was not checked.
+- Version detection in core dumps: the Linux default `coredump_filter`
+  (`0x33`) does not dump file-backed private mappings beyond the ELF header
+  page, so libc's read-only `GNU C Library ... release version 2.NN` banner is
+  normally absent from a core. Detection then uses version strings in
+  writable memory (only when they all name the same version), then a
+  `libc-2.NN.so` file name (glibc before 2.34), and otherwise starts from 2.35
+  and lets the malloc_state layout check and the tcache chunk size correct it.
+  To avoid the guess, set `heap_lens.glibcVersion`, or before dumping run
+  `echo 0x3f > /proc/<pid>/coredump_filter` so that file-backed mappings are
+  included.
 - When several threads share an arena, only one `tcache_perthread_struct` is
   walked (the arena's first chunk, or the first one found); the report lists
   the other candidates so they can be inspected one by one.
@@ -303,6 +322,7 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 |---|---|
 | `BN_INSTALL_DIR` | The Binary Ninja installation `tests/test_api_conformance.py` compares the API stub with. Without it the usual install directories are tried; the test is skipped when none is found (always on CI). |
 | `HEAP_LENS_PERF` | Set to any value to also check the CPU and wall-clock budgets of the scaling tests (off by default: shared CI runners under coverage are several times slower). The tests do their work and functional checks either way. |
+| `HEAP_LENS_SAMPLES` | A local directory of heap dumps to analyse in `tests/test_samples.py` (skipped when unset; never committed). Each `<name>.json` describes one dump: `{"heap_start": ..., "base": ..., "ptrsize": 8, "endian": "little", "glibc": "2.35", "main_arena": ..., "healthy": true}` (`heap_start` and `ptrsize` required). The raw bytes are `<name>.bin` mapped at `base` (default `heap_start`). Every dump must analyse without an unexpected exception and with bounded output; dumps marked `"healthy": true` must also report no error-severity issue. |
 
 The tests generate every heap they use (`tests/synthetic_heap.py` and
 `tests/scene_heaps.py`); `tests/PROVENANCE.md` describes the test data.

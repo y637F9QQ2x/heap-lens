@@ -927,6 +927,16 @@ def _chunk_states(
     return tuple(states)
 
 
+def _mmapped_note(mp: MallocPar) -> str:
+    """What ``mp_`` says about mmapped chunks, which no walk visits (empty when it counts none)."""
+    count = mp.values.get("n_mmaps", 0)
+    total = mp.values.get("mmapped_mem", 0)
+    if not count and not total:
+        return ""
+    return (f"mp_ reports {count} mmapped chunk(s) ({total:#x} bytes); Heap Lens does not enumerate or check "
+            f"mmapped chunks (use Show Chunk on one to decode it)")
+
+
 def _memory_notes(memory: object, regions: Sequence[HeapRegion]) -> List[str]:
     if not isinstance(memory, PagedMemory):
         return []
@@ -1323,6 +1333,10 @@ def _analyze_heap(
             if problems:
                 notes.append(f"mp_ at {mp_addr:#x} does not look like malloc_par ({'; '.join(problems)}); ignored")
                 mp = None
+            else:
+                note = _mmapped_note(mp)
+                if note:
+                    notes.append(note)
     global_max_fast: Optional[int] = None
     if global_max_fast_addr is not None:
         global_max_fast = reader.try_ptr(global_max_fast_addr)

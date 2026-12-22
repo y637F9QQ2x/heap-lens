@@ -391,7 +391,7 @@ class HeapTask(binaryninja.BackgroundTaskThread):
             if self.cancelled:
                 raise AnalysisCancelled("cancelled after the analysis")
             partial = bn_adapter.is_partial(result)
-            if partial and bn_adapter.has_heap_wide_report(bv):
+            if partial and bn_adapter.has_heap_wide_report(bv, use_hint=True):
                 result = replace(result, notes=tuple(result.notes) + (KEPT_NOTE,))
             self.report = result
             self.progress = f"{TITLE}: saving results..."
@@ -712,15 +712,25 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
     background task whose ``result`` is the path written (``None`` on
     failure).  ``None`` is returned when there is nothing to export or the
     dialog was cancelled.
+
+    When the view holds the small report hint (:func:`~.bn_adapter.report_meta`),
+    the stored report itself is read in the background task instead of on the
+    main thread; a view without the hint (saved by an older Heap Lens) reads
+    it here once and gains the hint.
     """
     _prepare(bv)
     result = _remembered(bv)
     stored: Optional[Dict[str, Any]] = None
+    load_later = False
     if not isinstance(result, (HeapReport, ArenaSet)):
-        stored = bn_adapter.load_report(bv)
-        if stored is None:
-            _message(NO_REPORT)
-            return None
+        if bn_adapter.report_meta(bv) is not None:
+            load_later = True
+        else:
+            stored = bn_adapter.load_report(bv)
+            if stored is None:
+                _message(NO_REPORT)
+                return None
+            bn_adapter.write_report_meta(bv, stored)
     path = binaryninja.get_save_filename_input("Export Heap Lens report as JSON", "json", "heap-lens-report.json")
     if not path:
         return None
@@ -728,7 +738,13 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
     wide = _remembered_wide(bv)
 
     def work(task: _CommandTask) -> Optional[str]:
+        nonlocal stored
         task.check_cancel("collecting the report")
+        if load_later:
+            stored = bn_adapter.load_report(bv)
+            if stored is None:  # the hint outlived its report
+                _message(NO_REPORT)
+                return None
         if stored is None:
             data: Any = bn_adapter.result_to_dict(result, max_items=10_000_000)
             if wide is not None:
