@@ -269,10 +269,13 @@ that returns a false value raises `AnalysisCancelled`.
 - Version detection in core dumps: the Linux default `coredump_filter`
   (`0x33`) does not dump file-backed private mappings beyond the ELF header
   page, so libc's read-only `GNU C Library ... release version 2.NN` banner is
-  normally absent from a core. Detection then uses version strings in
-  writable memory (only when they all name the same version), then a
-  `libc-2.NN.so` file name (glibc before 2.34), and otherwise starts from 2.35
-  and lets the malloc_state layout check and the tcache chunk size correct it.
+  normally absent from a core. A banner in a read-only segment is used at
+  once; banners in writable memory are used only when they all name the same
+  version. When they disagree, the version is not trusted and the file name
+  is not consulted. A `libc-2.NN.so` file name (glibc before 2.34) is searched
+  only when no banner was found at all, with the same read-only and agreement
+  rule. Without a usable version the analysis starts from 2.35 and lets the
+  malloc_state layout check and the tcache chunk size correct it.
   To avoid the guess, set `heap_lens.glibcVersion`, or before dumping run
   `echo 0x3f > /proc/<pid>/coredump_filter` so that file-backed mappings are
   included.
@@ -322,7 +325,7 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 |---|---|
 | `BN_INSTALL_DIR` | The Binary Ninja installation `tests/test_api_conformance.py` compares the API stub with. Without it the usual install directories are tried; the test is skipped when none is found (always on CI). |
 | `HEAP_LENS_PERF` | Set to any value to also check the CPU and wall-clock budgets of the scaling tests (off by default: shared CI runners under coverage are several times slower). The tests do their work and functional checks either way. |
-| `HEAP_LENS_SAMPLES` | A local directory of heap dumps to analyse in `tests/test_samples.py` (skipped when unset; never committed). Each `<name>.json` describes one dump: `{"heap_start": ..., "base": ..., "ptrsize": 8, "endian": "little", "glibc": "2.35", "main_arena": ..., "healthy": true}` (`heap_start` and `ptrsize` required). The raw bytes are `<name>.bin` mapped at `base` (default `heap_start`). Every dump must analyse without an unexpected exception and with bounded output; dumps marked `"healthy": true` must also report no error-severity issue. |
+| `HEAP_LENS_SAMPLES` | A local directory of heap dumps to analyse in `tests/test_samples.py` (skipped when unset; never committed). Each `<name>.json` describes one dump: `{"heap_start": ..., "base": ..., "ptrsize": 8, "endian": "little", "glibc": "2.35", "main_arena": ..., "mp_": ..., "healthy": true}` (`heap_start` and `ptrsize` required). The raw bytes are `<name>.bin` mapped at `base` (default `heap_start`). Every dump must analyse without an unexpected exception and with bounded output; dumps marked `"healthy": true` must also report no error-severity issue. |
 
 The tests generate every heap they use (`tests/synthetic_heap.py` and
 `tests/scene_heaps.py`); `tests/PROVENANCE.md` describes the test data.

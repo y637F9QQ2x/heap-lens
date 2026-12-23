@@ -122,10 +122,11 @@ METADATA_REPORT_META = "heap_lens.report_meta"
 """``{"version": 1, "format": n, "heap_wide": bool}``: a small hint about the stored report.
 
 Written next to every report :func:`store_report` saves, so the main thread
-and each inspection need not convert the whole report.  It is only a hint:
-a missing or unreadable one (views saved by an older Heap Lens) falls back
-to the report itself, and a hint that the report walked no heap is checked
-against the report, so a stale hint never loses a heap-wide report.
+need not convert the whole report before the Export dialog.  It is only a
+hint: decisions about the report (:func:`has_heap_wide_report`) are read
+from the report itself, which also corrects or drops a stale hint, and a
+missing or unreadable one (views saved by an older Heap Lens) falls back to
+the report.
 """
 METADATA_KEYS = (METADATA_REPORT, METADATA_INSPECTION, METADATA_ANNOTATED, METADATA_TAGGED, METADATA_TYPED,
                  METADATA_TYPEDEFS)
@@ -1556,20 +1557,24 @@ def report_meta(bv: Any) -> Optional[Dict[str, Any]]:
 def has_heap_wide_report(bv: Any, *, use_hint: bool = False) -> bool:
     """True when the stored report walked a heap (an all-arenas report, or one with chunks).
 
-    With ``use_hint`` a :data:`METADATA_REPORT_META` hint that says so is
-    trusted without converting the stored report; any other answer is read
-    from the report itself, and the hint is then rewritten to match it.
+    The answer always comes from the stored report itself: a hint alone
+    cannot prove that the report still exists or what it holds.  With
+    ``use_hint`` the :data:`METADATA_REPORT_META` hint is also kept in step
+    with the report: written when it is missing or says otherwise, and
+    dropped when no report can be read, so it never outlives its report.
     """
-    if use_hint:
-        meta = report_meta(bv)
-        if meta is not None and meta["heap_wide"]:
-            return True
     stored = load_report(bv)
+    if not use_hint:
+        return stored is not None and _is_heap_wide(stored)
+    meta = report_meta(bv)
     if stored is None:
+        if meta is not None:
+            _drop(bv, METADATA_REPORT_META)
         return False
-    if use_hint:
+    wide = _is_heap_wide(stored)
+    if meta is None or meta["heap_wide"] != wide:
         write_report_meta(bv, stored)
-    return _is_heap_wide(stored)
+    return wide
 
 
 def store_report(bv: Any, result: Result) -> bool:

@@ -44,8 +44,18 @@ def _samples():
 
 
 def _optional(sidecar, key):
+    """An optional address of the sidecar: absent (or null) is ``None``; an int or a string like ``"0x..."``."""
     value = sidecar.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 0)
+        except ValueError:
+            pass
+    pytest.fail(f"sidecar key {key!r} must be an integer or an integer string, not {type(value).__name__} {value!r}")
 
 
 @pytest.mark.parametrize("name", _samples())
@@ -74,3 +84,15 @@ def test_real_sample(name):
     if sidecar.get("healthy") is True:
         errors = [issue for issue in report.issues if issue.severity == "error"]
         assert errors == [], f"{name}: {len(errors)} error-severity issue(s), first: {errors[0]}"
+
+
+def test_optional_sidecar_values_are_parsed_or_rejected():
+    """Runs without HEAP_LENS_SAMPLES: a hex string is used, never silently dropped."""
+    assert _optional({}, "base") is None
+    assert _optional({"base": None}, "base") is None
+    assert _optional({"base": 4096}, "base") == 4096
+    assert _optional({"mp_": "0x7ffff7e1a000"}, "mp_") == 0x7FFFF7E1A000
+    assert _optional({"main_arena": "140737352146048"}, "main_arena") == 140737352146048
+    for bad in (True, 1.5, "zz", [1]):
+        with pytest.raises(pytest.fail.Exception, match="sidecar key 'base'"):
+            _optional({"base": bad}, "base")

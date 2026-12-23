@@ -716,7 +716,10 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
     When the view holds the small report hint (:func:`~.bn_adapter.report_meta`),
     the stored report itself is read in the background task instead of on the
     main thread; a view without the hint (saved by an older Heap Lens) reads
-    it here once and gains the hint.
+    it here once and gains the hint in the task, after a file was chosen, so
+    a cancelled dialog leaves the view unchanged.  A hint that outlived its
+    report cannot be noticed before the dialog: the task then shows NO_REPORT,
+    returns ``None`` and drops the hint, so the next export stops at once.
     """
     _prepare(bv)
     result = _remembered(bv)
@@ -730,7 +733,7 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
             if stored is None:
                 _message(NO_REPORT)
                 return None
-            bn_adapter.write_report_meta(bv, stored)
+    add_hint = stored is not None
     path = binaryninja.get_save_filename_input("Export Heap Lens report as JSON", "json", "heap-lens-report.json")
     if not path:
         return None
@@ -742,9 +745,12 @@ def export_report_command(bv: Any) -> Optional[_CommandTask]:
         task.check_cancel("collecting the report")
         if load_later:
             stored = bn_adapter.load_report(bv)
-            if stored is None:  # the hint outlived its report
+            if stored is None:  # the hint outlived its report: has_heap_wide_report drops it
+                bn_adapter.has_heap_wide_report(bv, use_hint=True)
                 _message(NO_REPORT)
                 return None
+        elif add_hint:
+            bn_adapter.write_report_meta(bv, stored)
         if stored is None:
             data: Any = bn_adapter.result_to_dict(result, max_items=10_000_000)
             if wide is not None:

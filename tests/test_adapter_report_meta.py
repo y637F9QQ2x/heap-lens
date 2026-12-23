@@ -61,18 +61,20 @@ def test_store_report_writes_the_hint(settings_registered):
     assert "heap_wide" not in bn_adapter.load_report(bv)
 
 
-def test_a_heap_wide_hint_spares_converting_the_report(settings_registered):
+def test_the_report_itself_decides_even_with_a_heap_wide_hint(settings_registered):
+    # A hint alone cannot prove the report still exists (it may have been removed or replaced), so the
+    # report is always read; the matching hint is only read, never rewritten.
     scenario, bv = counting_view()
     full = bn_adapter.analyze_view(bv, heap_start=scenario.base, arena_addr=scenario.arena.addr)
     bn_adapter.store_report(bv, full)
     bv.queries.clear()
     assert bn_adapter.has_heap_wide_report(bv, use_hint=True)
-    assert bv.queries == [bn_adapter.METADATA_REPORT_META]
+    assert bv.queries == [bn_adapter.METADATA_REPORT, bn_adapter.METADATA_REPORT_META]
     bv.queries.clear()
     tcache_only = analyze_heap(scenario.memory(), tcache_addr=scenario.tcache_addr)
     assert bn_adapter.store_report(bv, tcache_only) is True
-    assert bn_adapter.METADATA_REPORT not in bv.queries
-    # without the hint the report itself still decides
+    assert bn_adapter.METADATA_REPORT in bv.queries
+    # without use_hint only the report is read
     bv.queries.clear()
     assert bn_adapter.has_heap_wide_report(bv)
     assert bv.queries == [bn_adapter.METADATA_REPORT]
@@ -184,3 +186,88 @@ def test_export_with_a_hint_but_no_report(settings_registered, tmp_path):
     bn.RESPONSES["save"] = [str(target)]
     task = plugin.export_report_command(bv)
     assert task.result is None and not target.exists() and "No Heap Lens report" in bn.MESSAGES[-1][1]
+    # the stale hint is dropped, so the next export says so before any dialog
+    assert bn_adapter.report_meta(bv) is None
+    bn.RESPONSES["save"] = [str(target)]
+    assert plugin.export_report_command(bv) is None
+    assert bn.RESPONSES["save"] == [str(target)]  # the dialog was not opened
+
+
+TRUE_HINT = {"version": bn_adapter.STATE_VERSION, "format": REPORT_FORMAT, "heap_wide": True}
+
+
+def test_a_heap_wide_hint_without_its_report_is_not_trusted(settings_registered):
+    scenario, bv = scenario_view()
+    full = bn_adapter.analyze_view(bv, heap_start=scenario.base, arena_addr=scenario.arena.addr)
+    bn_adapter.store_report(bv, full)
+    assert bn_adapter.report_meta(bv)["heap_wide"] is True
+    bv.remove_metadata(bn_adapter.METADATA_REPORT)  # removed from the console; the hint stays
+    assert not bn_adapter.has_heap_wide_report(bv, use_hint=True)
+    assert bn_adapter.report_meta(bv) is None  # the stale hint is dropped
+    bv.store_metadata(bn_adapter.METADATA_REPORT_META, TRUE_HINT)
+    tcache_only = analyze_heap(scenario.memory(), tcache_addr=scenario.tcache_addr)
+    assert bn_adapter.store_report(bv, tcache_only) is False  # it becomes the report, not a hidden inspection
+    assert bn_adapter.load_report(bv) is not None and bn_adapter.load_inspection(bv) is None
+    assert bn_adapter.report_meta(bv)["heap_wide"] is False
+
+
+def test_a_heap_wide_hint_beside_a_report_without_a_heap_is_corrected(settings_registered):
+    scenario, bv = scenario_view()
+    tcache_only = analyze_heap(scenario.memory(), tcache_addr=scenario.tcache_addr)
+    # Heap Lens 1.0.4 wrote a report that walked no heap and left the newer True hint alone
+    bv.store_metadata(bn_adapter.METADATA_REPORT, bn_adapter.result_to_dict(tcache_only))
+    bv.store_metadata(bn_adapter.METADATA_REPORT_META, TRUE_HINT)
+    assert bn_adapter.has_heap_wide_report(bv) is False
+    assert bn_adapter.has_heap_wide_report(bv, use_hint=True) is False
+    assert bn_adapter.report_meta(bv)["heap_wide"] is False
+    bv.store_metadata(bn_adapter.METADATA_REPORT_META, TRUE_HINT)
+    assert bn_adapter.store_report(bv, tcache_only) is False
+
+
+def test_the_analysis_task_adds_no_kept_note_for_a_stale_hint(settings_registered):
+    scenario, bv = scenario_view()
+    bv.store_metadata(bn_adapter.METADATA_REPORT_META, TRUE_HINT)  # no report stored
+    task = plugin.HeapTask(bv, "tcache", tcache_addr=scenario.tcache_addr)
+    task.run()
+    assert task.report is not None and plugin.KEPT_NOTE not in task.report.notes
+    assert bn_adapter.load_report(bv) is not None and bn_adapter.load_inspection(bv) is None
+
+
+class CountingStores(bn.BinaryView):
+    """Records every metadata key written or removed."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.writes = []
+
+    def store_metadata(self, key, md, flags=None, isAuto=None):
+        self.writes.append(key)
+        return super().store_metadata(key, md, flags, isAuto)
+
+    def remove_metadata(self, key):
+        self.writes.append(("remove", key))
+        return super().remove_metadata(key)
+
+
+def test_a_matching_hint_is_not_rewritten(settings_registered):
+    bv = CountingStores()
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"kind": "arenas"})
+    bv.store_metadata(bn_adapter.METADATA_REPORT_META, TRUE_HINT)
+    bv.writes.clear()
+    for _ in range(3):
+        assert bn_adapter.has_heap_wide_report(bv, use_hint=True)
+    assert bv.writes == []
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"kind": "heap", "chunk_count": 0})
+    bv.writes.clear()
+    for _ in range(3):
+        assert not bn_adapter.has_heap_wide_report(bv, use_hint=True)
+    assert bv.writes == [bn_adapter.METADATA_REPORT_META]  # corrected once, then left alone
+
+
+def test_a_cancelled_export_does_not_change_the_view(settings_registered):
+    bv = CountingStores(arch=bn.Architecture("x86_64", 8))
+    bv.store_metadata(bn_adapter.METADATA_REPORT, {"kind": "arenas"})  # as saved by Heap Lens 1.0.4: no hint
+    bv.writes.clear()
+    bn.RESPONSES["save"] = [None]
+    assert plugin.export_report_command(bv) is None
+    assert bv.writes == [] and bn_adapter.report_meta(bv) is None
