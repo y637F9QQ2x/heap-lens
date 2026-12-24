@@ -6,7 +6,7 @@ dump): chunk headers, arenas (`struct malloc_state`), thread heaps
 (`heap_info`), `mp_` (`struct malloc_par`), the fastbins, the unsorted, small
 and large bins and the per-thread cache. It reports where these structures
 disagree with each other. Several of the checks are ones glibc runs itself,
-and the Issue kinds table quotes glibc's error message for them.
+and the Issue kinds table quotes glibc's error messages for some of them.
 
 A static executable or library on disk has no heap: the commands need a view
 of a running or dumped process.
