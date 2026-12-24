@@ -667,7 +667,7 @@ def _walk_region(
             limit = min(limit, bounds[1])
         bad = walk.stop_addr
         if walk.status == WALK_TRUNCATED and bad + 2 * params.ptrsize > limit:
-            break  # the region really ends here
+            break  # no room for another chunk header before the region end
         found = _resume_point(reader, params, bad, limit, known, anchors, scan=walk.status != WALK_TRUNCATED,
                               ticker=ticker, budget=scan_budget)
         if found is None:

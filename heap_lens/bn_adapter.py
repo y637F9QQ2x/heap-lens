@@ -245,7 +245,7 @@ def _scope_values(settings: Any, scope: Any, resource: Any = None) -> Dict[str, 
     try:
         raw = settings.serialize_settings(resource, scope)
         data = json.loads(raw) if raw else {}
-    except Exception:  # an unreadable scope simply has nothing to carry over
+    except Exception:  # an unreadable scope has nothing to carry over
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -404,7 +404,7 @@ def _windowed_hits(bv: Any, finder: Callable[..., Any], marker: bytes, *, limit:
 
             try:
                 finder(position, min(stop + overlap, span_end), marker, match_callback=on_match)
-            except Exception:  # a failed search simply finds nothing
+            except Exception:  # a failed search finds nothing
                 return
             for addr in sorted(set(found))[:want]:
                 yield addr
@@ -440,7 +440,7 @@ def _hits(bv: Any, marker: bytes, *, limit: int = MAX_VERSION_HITS,
         ticker.report(stage)
         try:
             found = finder(position, marker)
-        except Exception:  # a failed search simply finds nothing
+        except Exception:  # a failed search finds nothing
             return
         if found is None or not isinstance(found, int) or found < position or (end and found >= end):
             return
@@ -1279,7 +1279,7 @@ def _tag_texts(bv: Any, addr: int) -> List[str]:
         return []
     try:
         tags = list(getter(addr) or [])
-    except Exception:  # unreadable tags are simply not merged
+    except Exception:  # unreadable tags are not merged
         return []
     return [str(tag.data) for tag in tags
             if getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE and getattr(tag, "data", None)]

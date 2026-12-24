@@ -636,7 +636,7 @@ class DataVariable:
 
 
 def _check_metadata(value: Any) -> None:
-    """Reject what binaryninja.metadata.Metadata rejects (notably None)."""
+    """Reject what binaryninja.metadata.Metadata rejects (None among them)."""
     if isinstance(value, (bool, int, float, str, bytes)):
         if isinstance(value, int) and not isinstance(value, bool) and not 0 <= value < (1 << 64):
             raise ValueError("integer metadata must fit in an unsigned 64-bit value")
@@ -712,7 +712,7 @@ class BinaryView:
         self.segments.sort(key=lambda item: item.start)
         return segment
 
-    # geometry ---------------------------------------------------------------
+    # geometry
     @property
     def start(self) -> int:
         starts = [region[0] for region in self._regions] + [segment.start for segment in self.segments]
@@ -817,7 +817,7 @@ class BinaryView:
     def get_sections_at(self, addr: int) -> List[Section]:
         return [section for section in self.sections.values() if section.start <= addr < section.end]
 
-    # functions and symbols -------------------------------------------------
+    # functions and symbols
     def add_function(self, addr: int, name: Optional[str] = None) -> Function:
         function = Function(self, addr, name or f"sub_{addr:x}")
         self.functions.append(function)
@@ -854,7 +854,7 @@ class BinaryView:
         return [sym for entries in self._symbols.values() for sym in entries
                 if name in (sym.short_name, sym.full_name, sym.raw_name)]
 
-    # comments, metadata, undo ----------------------------------------------
+    # comments, metadata, undo
     def get_comment_at(self, addr: int) -> str:
         return self._comments.get(addr, "")
 
@@ -908,7 +908,7 @@ class BinaryView:
     def commit_undo_actions(self, id: Optional[str] = None) -> None:
         self.undo_log.append("commit")
 
-    # tags ----------------------------------------------------------------------
+    # tags
     def create_tag_type(self, name: str, icon: str) -> TagType:
         tag_type = TagType(name, icon)
         self._tag_types[name] = tag_type
@@ -941,7 +941,7 @@ class BinaryView:
     def tagged_addresses(self) -> List[int]:
         return sorted(self._tags)
 
-    # types and data variables ---------------------------------------------------
+    # types and data variables
     def parse_types_from_string(self, text: str, options: Optional[List[str]] = None,
                                 include_dirs: Optional[List[str]] = None,
                                 import_dependencies: bool = True) -> BasicTypeParserResult:
@@ -978,7 +978,7 @@ class BinaryView:
     def data_vars(self) -> Dict[int, DataVariable]:
         return dict(self._data_vars)
 
-    # reports -----------------------------------------------------------------
+    # reports
     def show_markdown_report(self, title: str, contents: str, plaintext: str = "") -> None:
         self.reports.append((title, contents, plaintext))
 

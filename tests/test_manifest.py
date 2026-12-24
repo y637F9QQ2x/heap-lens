@@ -183,6 +183,6 @@ def test_readme_has_no_attribution_or_byline():
     assert re.search(r"\bas an " + "ai\\b", lowered) is None
     byline = re.compile(r"\bby\s+kazuma\b|^\s*author\s*:|\bcreated\s+by\b", re.IGNORECASE | re.MULTILINE)
     assert byline.search(readme) is None
-    # the License section ends with the plain licence line and names no one (the copyright is in LICENSE)
+    # the License section ends with the plain license line and names no one (the copyright is in LICENSE)
     assert readme.rstrip().endswith("\n\nMIT, see [LICENSE](LICENSE).")
     assert "Kazuma Matsumoto" not in readme

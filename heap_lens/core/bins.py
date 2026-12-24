@@ -566,7 +566,7 @@ def walk_fastbin(
     """Chunk addresses of a fastbin, following ``fd`` from ``head``.
 
     Same options as :func:`trace_fastbin`; the list ends early (without an
-    exception) at a cycle, an unreadable link or the length cap - use
+    exception) at a cycle, an unreadable link or the length cap; use
     :func:`trace_fastbin` to learn why.
     """
     walk = trace_fastbin(data, head, ptrsize, base=base, endian=endian, safe_linking=safe_linking,
