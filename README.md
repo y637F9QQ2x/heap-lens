@@ -5,7 +5,8 @@ heap from memory a view can read (a core dump, a debugger view or a raw memory
 dump): chunk headers, arenas (`struct malloc_state`), thread heaps
 (`heap_info`), `mp_` (`struct malloc_par`), the fastbins, the unsorted, small
 and large bins and the per-thread cache. It reports where these structures
-disagree with each other, in the spirit of glibc's own integrity checks.
+disagree with each other. Several of the checks are ones glibc runs itself,
+and the Issue kinds table quotes glibc's error message for them.
 
 A static executable or library on disk has no heap: the commands need a view
 of a running or dumped process.
@@ -16,7 +17,7 @@ Install Heap Lens from the Extension Manager
 (**Plugins > Manage Extensions**), or clone this repository into the Binary
 Ninja user plugins folder.
 
-## Which address do I select?
+## Selecting the address
 
 Each command that works on an address expects a particular one:
 
@@ -28,24 +29,26 @@ Each command that works on an address expects a particular one:
 | Show Chunk Header Here | A chunk header (`prev_size`, then `size`). | `0x5555555592a0` |
 | Show Chunk for User Pointer Here | A pointer `malloc()` returned (header + 2 * pointer size). | `0x5555555592b0` |
 
-Worked example with a core dump: open the core in Binary Ninja, find the
-start of the `[heap]` mapping (its start is the first chunk), select that
-address and run **Analyze Heap Starting Here**. An ELF core names only
-file-backed mappings (its `NT_FILE` note), so the anonymous `[heap]` mapping
-may carry no name in the view (not verified in Binary Ninja): it is usually
-the writable segment that follows the executable's own data segments, and
-`/proc/<pid>/maps` of the live process (or `info proc mappings` in gdb) shows
-its start (**Analyze Main Heap** finds the main heap from the arena instead,
-asking for `main_arena` when no setting or symbol gives it). For **Analyze
-Heap Starting Here**, if the view has a
-`main_arena` symbol (debug symbols for libc), it is used. Without one, Heap
-Lens walks the heap to its top chunk, searches the view for the pointer to it
-and checks whether the place it is stored is the `top` field of a
-`malloc_state` (core dumps contain libc's writable data, which holds
-`main_arena`; this search walks at most 50 000 chunks and runs in the
-background task, so it shows its progress and can be cancelled); only when
-that fails are you asked for the arena address.
-Thread heaps need no arena at all: their `heap_info` names it.
+Worked example with a core dump: open the core in Binary Ninja, select the
+start of the `[heap]` mapping (the first chunk starts there) and run Analyze
+Heap Starting Here.
+
+An ELF core names only file-backed mappings (its `NT_FILE` note), so the
+anonymous `[heap]` mapping may carry no name in the view (not verified in
+Binary Ninja). It is usually the writable segment that follows the
+executable's own data segments, and `/proc/<pid>/maps` of the live process
+(or `info proc mappings` in gdb) shows its start. Analyze Main Heap does not
+need the start: it finds the main heap from the arena and asks for
+`main_arena` only when no setting or symbol gives it.
+
+Analyze Heap Starting Here uses the `main_arena` symbol when the view has one
+(debug symbols for libc). Without it, Heap Lens walks the heap to its top
+chunk, searches the view for a pointer to that chunk and checks whether the
+place that holds it is the `top` field of a `malloc_state`; a core dump
+contains libc's writable data, which holds `main_arena`. The search walks at
+most 50000 chunks and runs in the background task, where it shows its
+progress and can be cancelled. You are asked for the arena address only when
+it fails. Thread heaps need no arena at all: their `heap_info` names it.
 
 ## Commands
 
@@ -53,9 +56,9 @@ All commands are under **Plugins > Heap Lens**:
 
 | Command | What it does |
 |---|---|
-| Analyze Heap Starting Here | Walks the heap whose first chunk (or thread-heap `heap_info`) is selected, with its arena, tcache and every free list, and reports every issue. The arena is the `heap_lens.arenaAddress` setting, else the `heap_info.ar_ptr` of a thread heap, else the `main_arena` symbol, else the `malloc_state` whose `top` points at this heap's top chunk, else you are asked (cancel to analyse without an arena; the report then says which lists were not walked). For a thread arena every heap of the arena is walked, following `heap_info.prev`. |
-| Analyze Main Heap | Finds `main_arena` (setting, symbol or prompt), locates its heap from `mp_.sbrk_base`, from the top chunk end minus `system_mem`, or from the segment that holds the top chunk, and analyses it. The report says which method found the start. |
-| Analyze All Arenas | Follows `main_arena.next` through every arena (with a cycle guard) and analyses each one with all of its heaps, in one report with a summary table. |
+| Analyze Heap Starting Here | Walks the heap whose first chunk (or thread-heap `heap_info`) is selected, with its arena, tcache and every free list, and reports every issue. The arena is the `heap_lens.arenaAddress` setting, else the `heap_info.ar_ptr` of a thread heap, else the `main_arena` symbol, else the `malloc_state` whose `top` points at this heap's top chunk, else you are asked (cancel to analyze without an arena; the report then says which lists were not walked). For a thread arena every heap of the arena is walked, following `heap_info.prev`. |
+| Analyze Main Heap | Finds `main_arena` (setting, symbol or prompt), locates its heap from `mp_.sbrk_base`, from the top chunk end minus `system_mem`, or from the segment that holds the top chunk, and analyzes it. The report says which method found the start. |
+| Analyze All Arenas | Follows `main_arena.next` through every arena (with a cycle guard) and analyzes each one with all of its heaps, in one report with a summary table. |
 | Inspect Arena (malloc_state) Here | Decodes the selected `malloc_state`, walks its fastbins and bins and the heap(s) it owns. |
 | Inspect tcache_perthread_struct Here | Decodes the selected tcache struct and walks its bins. |
 | Show Chunk Header Here | Shows one chunk: header and flags, `fd`/`bk` (and the safe-linking revealed `next`), `fd_nextsize`/`bk_nextsize` for large sizes, the tcache `key`, the next chunk's `PREV_INUSE` (free or in use), the tcache, fastbin and bin the size maps to, and warnings for implausible headers. If the address looks like a user pointer, it says so. For an `IS_MMAPPED` chunk it shows the mapping `munmap_chunk()` would release and checks that it is page aligned (from glibc 2.43 the chunk size leaves out a trailing header and bit 0 of `prev_size` marks a huge-page mapping). The glibc version, `MALLOC_ALIGNMENT` and safe-linking mode are those of the last analysis of the view (including its corrections), unless `heap_lens.glibcVersion` was set to another version after it; without one, the `heap_lens.glibcVersion` setting or the libc banner in the view decides (searched once per session, again when the view's segments change). The view names the layout it used. |
@@ -74,25 +77,25 @@ message box as well as in the log.
 
 ## The report
 
-- **Target** names the glibc version and `MALLOC_ALIGNMENT` and where they came
-  from: the setting, a version string found in the view, the malloc_state
-  layout check, the tcache chunk size, or the default.
-- **Free lists** has one row per non-empty list with its size class (for
-  example `tcache[3]` holds `0x50`, `largebin[64]` holds `0x400-0x430`), the
-  entry count with `counts[i]` (or `num_slots[i]` from glibc 2.42), the walk
+- The `Target` row names the glibc version and `MALLOC_ALIGNMENT` and where
+  they came from: the setting, a version string found in the view, the
+  malloc_state layout check, the tcache chunk size, or the default.
+- The Free lists section has one row per non-empty list with its size class
+  (for example `tcache[3]` holds `0x50`, `largebin[64]` holds `0x400-0x430`),
+  the entry count with `counts[i]` (or `num_slots[i]` from glibc 2.42), the walk
   status and the chain. Chains always list chunk addresses, also for tcache
   bins, whose stored pointers are user pointers 2 * pointer size higher.
-- **Chunks** lists every walked chunk with its state (`top`, `free (<lists>)`,
-  `in use`, `fencepost`, `mmapped`, `free (in no walked bin)`, `unknown (next
-  header unreadable)`, or `in use, or in a fastbin` when no arena was walked)
-  and the kinds of the issues at its address.
+- The Chunks section lists every walked chunk with its state (`top`,
+  `free (<lists>)`, `in use`, `fencepost`, `mmapped`, `free (in no walked
+  bin)`, `unknown (next header unreadable)`, or `in use, or in a fastbin` when
+  no arena was walked) and the kinds of the issues at its address.
 - Addresses are links: clicking one navigates the view there.
 - The Markdown report lists at most 2000 issues (errors first) and 2000
   chunks (500 for Analyze All Arenas; there both limits are shared by all
   arenas); Export Last Report as JSON writes them all. An analysis keeps at
-  most 10 000 issues of one kind (the lowest addresses) and its notes say how
+  most 10000 issues of one kind (the lowest addresses) and its notes say how
   many more were dropped. Analyze All Arenas stops once the arenas it
-  analysed hold 20 000 issues, and the last arena's notes say so.
+  analyzed hold 20000 issues, and the last arena's notes say so.
 - The report is stored as view metadata (`heap_lens.report`); a stored report
   that cannot be read, or that a newer Heap Lens wrote, is ignored. Comments
   start with `[heap-lens]` (for example `chunk size=0x20 flags=PREV_INUSE
@@ -131,11 +134,11 @@ message box as well as in the log.
 | `heap_lens.maxReadBytes` | Maximum bytes read | `268435456` | Maximum bytes read from the view for one analysis. Memory is read page by page where the analysis needs it (an unreadable page is a hole, not the end of the heap); the report notes when this limit was reached. |
 
 Release 1.0.0 named these settings `heaplens.<name>` and kept its view
-metadata under `heaplens.*`. Nothing is lost on upgrade: values saved under
-the old names (in the user settings, a project or a database) are copied to
-the new names when Heap Lens loads or first works on a view, and the stored
-report and the records of its comments, tags and types move to the
-`heap_lens.*` keys. The old settings entries are left in place.
+metadata under `heaplens.*`. Values saved under the old names (in the user
+settings, a project or a database) are copied to the new names when Heap Lens
+loads or first works on a view, and the stored report and the records of its
+comments, tags and types move to the `heap_lens.*` keys. The old settings
+entries are left in place.
 
 ## Supported glibc versions
 
@@ -236,7 +239,7 @@ report = analyze_heap(memory, 0x555555559000, arena_addr=0x7FFFF7E19C80,
 print(format_report(report))
 ```
 
-`analyze_arenas(memory, main_arena)` analyses every arena of the ring, and
+`analyze_arenas(memory, main_arena)` analyzes every arena of the ring, and
 `PagedMemory(spans, fetch)` reads memory on demand through a callback.
 Lower-level functions take a bytes snapshot plus an optional `base` address
 (or a `Memory`): `parse_chunk`, `walk_chunks`, `parse_malloc_state`,
@@ -256,16 +259,17 @@ that returns a false value raises `AnalysisCancelled`.
 - The tests use synthetic heaps only. They follow glibc's public sources, but
   no memory of a real process is distributed with Heap Lens, so a way in
   which a particular distribution's build differs from those sources (a
-  backported patch, for example) is not covered. A heap that Heap Lens
-  misreads is very welcome as an issue report.
+  backported patch, for example) is not covered. To report a heap that Heap
+  Lens misreads, open an issue with the glibc version, the distribution and
+  the JSON from Export Last Report as JSON.
 - The whole-process scenes cover the layouts of x86-64, i386, aarch64, 32-bit
   ARM and s390x. Other architectures (PowerPC, MIPS, RISC-V) use the same
   arithmetic with their pointer size, byte order and `MALLOC_ALIGNMENT`, and
   are covered by smaller synthetic tests.
 - Mmapped chunks are not enumerated, because no list references them; Show
   Chunk decodes one when selected. When `mp_` was read, the report's notes
-  give the number of mmapped chunks and bytes it counts, so it is clear what
-  was not checked.
+  give the number of mmapped chunks and bytes that `mp_` counts; those chunks
+  were not checked.
 - Version detection in core dumps: the Linux default `coredump_filter`
   (`0x33`) does not dump file-backed private mappings beyond the ELF header
   page, so libc's read-only `GNU C Library ... release version 2.NN` banner is
@@ -325,10 +329,9 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 |---|---|
 | `BN_INSTALL_DIR` | The Binary Ninja installation `tests/test_api_conformance.py` compares the API stub with. Without it the usual install directories are tried; the test is skipped when none is found (always on CI). |
 | `HEAP_LENS_PERF` | Set to any value to also check the CPU and wall-clock budgets of the scaling tests (off by default: shared CI runners under coverage are several times slower). The tests do their work and functional checks either way. |
-| `HEAP_LENS_SAMPLES` | A local directory of heap dumps to analyse in `tests/test_samples.py` (skipped when unset; never committed). Each `<name>.json` describes one dump: `{"heap_start": ..., "base": ..., "ptrsize": 8, "endian": "little", "glibc": "2.35", "main_arena": ..., "mp_": ..., "healthy": true}` (`heap_start` and `ptrsize` required). The raw bytes are `<name>.bin` mapped at `base` (default `heap_start`). Every dump must analyse without an unexpected exception and with bounded output; dumps marked `"healthy": true` must also report no error-severity issue. |
+| `HEAP_LENS_SAMPLES` | A local directory of heap dumps to analyze in `tests/test_samples.py` (skipped when unset; never committed). Each `<name>.json` describes one dump: `{"heap_start": ..., "base": ..., "ptrsize": 8, "endian": "little", "glibc": "2.35", "main_arena": ..., "mp_": ..., "healthy": true}` (`heap_start` and `ptrsize` required). The raw bytes are `<name>.bin` mapped at `base` (default `heap_start`). Every dump must analyze without an unexpected exception and with bounded output; dumps marked `"healthy": true` must also report no error-severity issue. |
 
-The tests generate every heap they use (`tests/synthetic_heap.py` and
-`tests/scene_heaps.py`); `tests/PROVENANCE.md` describes the test data.
+The heap generators are `tests/synthetic_heap.py` and `tests/scene_heaps.py`.
 
 ## License
 
