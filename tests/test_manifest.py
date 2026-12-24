@@ -117,7 +117,7 @@ def test_descriptions(manifest):
 def test_version(manifest):
     from heap_lens import __version__
 
-    assert manifest["version"] == "1.0.4" == __version__
+    assert manifest["version"] == "1.0.5" == __version__
     assert VERSION_RE.match(manifest["version"])
     assert f'version = "{manifest["version"]}"' in _read("pyproject.toml")  # [project].version is a version spot
 
